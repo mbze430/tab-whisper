@@ -63,8 +63,7 @@ whisper.cpp / faster-whisper server, which uses `/v1/audio/transcriptions`).
 The extension derives the `/translations` endpoint from whichever base
 you enter, so you only need to get the transcriptions URL right.
 
-If your OpenWebUI is on a different host/port (e.g. another machine on
-your LAN, `http://192.168.x.x:8080`), put that host/port in the URL.
+If your OpenWebUI is on a different host/port, put that host/port in the URL.
 The manifest allows `localhost` and `127.0.0.1` only. If your server is
 on another LAN host, add it to `host_permissions` in `manifest.json`
 and reload the extension.

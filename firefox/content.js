@@ -537,7 +537,7 @@ function llmTargetCode() {
     form.append('model', settings.model || 'whisper-1');
     // verbose_json (v1.0.11): 'json' returns text only — verbose_json also
     // returns the auto-detected source language. Standard OpenAI, supported
-    // by fedirz faster-whisper-server.
+    // by most Whisper servers.
     form.append('response_format', 'verbose_json');
     // No language param when the LLM pass is on: auto-detect is the point.
     if (effectiveTask === 'transcribe' && settings.language && !llmOn) form.append('language', settings.language);
@@ -559,7 +559,7 @@ function llmTargetCode() {
         if ((res.status === 404 || res.status === 405 || res.status === 500) && settings.task === 'translate' && !llmOn && !translateFallbackTried) {
           translateFallbackTried = true;
           settings.task = 'transcribe';
-          status('Translations endpoint ' + res.status + ' on this server — falling back to transcriptions (Russian text), keep capturing. Check docker logs whisper-openai for the 500 cause.');
+          status('Translations endpoint ' + res.status + ' on this server — falling back to transcriptions (Russian text), keep capturing. Check your Whisper server logs for the 500 cause.');
           return;
         }
         if (res.status === 401 || res.status === 403) { fatal(msg); return; }

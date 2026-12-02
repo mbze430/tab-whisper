@@ -262,7 +262,7 @@ async function postChunk(blob, index) {
   form.append('model', settings.model || 'whisper-1');
   // verbose_json (v1.0.12): 'json' returns text only — verbose_json also
   // returns the auto-detected source language, duration, and segments.
-  // fedirz faster-whisper-server supports it; it's standard OpenAI.
+  // Most Whisper servers support it; it's standard OpenAI.
   form.append('response_format', 'verbose_json');
   // No language param when the LLM pass is on: auto-detect is the point.
   if (effectiveTask === 'transcribe' && settings.language && !llmOn) {
@@ -284,7 +284,7 @@ async function postChunk(blob, index) {
       const body = await res.text().catch(() => '');
       const msg = 'Whisper HTTP ' + res.status + ' on ' + url + (body ? ' — ' + body.slice(0, 300) : '') +
         '. Check the Whisper URL in the popup (OpenWebUI uses /api/v1/audio/transcriptions, plain whisper.cpp / faster-whisper servers use /v1/audio/transcriptions).';
-      // fedirz faster-whisper-server may not implement /v1/audio/translations:
+      // Some Whisper servers may not implement /v1/audio/translations:
       // fall back to /v1/audio/transcriptions once and keep capturing.
       // 500 too (Firefox parity): the server crashes on a silent/music
       // chunk — usually language detection, or the model OOMing against
@@ -293,7 +293,7 @@ async function postChunk(blob, index) {
       if ((res.status === 404 || res.status === 405 || res.status === 500) && settings.task === 'translate' && !llmOn && !translateFallbackTried) {
         translateFallbackTried = true;
         settings.task = 'transcribe';
-        status('Translations endpoint ' + res.status + ' on this server — falling back to transcriptions (Russian text), keep capturing. Check docker logs whisper-openai for the 500 cause.');
+        status('Translations endpoint ' + res.status + ' on this server — falling back to transcriptions (Russian text), keep capturing. Check your Whisper server logs for the 500 cause.');
         return;
       }
       if (res.status === 401 || res.status === 403) {

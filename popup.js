@@ -1,17 +1,26 @@
 // Tab Whisper — popup: Start/Stop, settings, transcript history.
 // Settings are stored in chrome.storage.local and read by the
 // background / offscreen document. No defaults point at any real
-// server of Johnny's — the default is localhost, he fills in his own.
+// No defaults point at any real server — the default is localhost, you fill in your own.
 
 const DEFAULT_SETTINGS = {
-  whisperUrl: 'http://10.0.253.30:10300/v1/audio/transcriptions',
+  whisperUrl: 'http://localhost:8080/v1/audio/transcriptions',
   apiKey: '',
   model: 'whisper-1',
   language: 'ru',
   task: 'translate',
   chunkSeconds: 10,
   overlayEnabled: true,
-  minDb: -40
+  minDb: -40,
+  showSkipped: true,
+  // LLM idiom pass (v1.0.17): default OFF. llmUrl / llmModel are
+  // user-editable, exactly like the Whisper URL — defaults are
+  // localhost placeholders (model auto-discovered via GET /v1/models).
+  llmEnabled: false,
+  llmUrl: 'http://localhost:8080/v1/completions',
+  llmModel: '',
+  llmContextLines: 8,
+  llmTargetLang: 'English'
 };
 
 const $ = (id) => document.getElementById(id);
@@ -25,7 +34,13 @@ function readForm() {
     task: $('task').value,
     chunkSeconds: Math.max(3, Math.min(60, Number($('chunkSeconds').value) || 10)),
     minDb: Math.max(-60, Math.min(-10, Number($('minDb').value) || -40)),
-    overlayEnabled: $('overlayEnabled').checked
+    showSkipped: $('showSkipped').checked,
+    overlayEnabled: $('overlayEnabled').checked,
+    llmEnabled: $('llmEnabled').checked,
+    llmUrl: $('llmUrl').value.trim() || DEFAULT_SETTINGS.llmUrl,
+    llmModel: $('llmModel').value.trim() || DEFAULT_SETTINGS.llmModel,
+    llmContextLines: Math.max(1, Math.min(20, Number($('llmContextLines').value) || 8)),
+    llmTargetLang: $('llmTargetLang').value.trim() || 'English'
   };
 }
 
@@ -37,7 +52,13 @@ function fillForm(s) {
   $('task').value = s.task;
   $('chunkSeconds').value = s.chunkSeconds;
   $('minDb').value = (s.minDb === undefined || s.minDb === null) ? -40 : s.minDb;
+  $('showSkipped').checked = s.showSkipped !== false;
   $('overlayEnabled').checked = s.overlayEnabled !== false;
+  $('llmEnabled').checked = s.llmEnabled === true;
+  $('llmUrl').value = s.llmUrl || DEFAULT_SETTINGS.llmUrl;
+  $('llmModel').value = s.llmModel || DEFAULT_SETTINGS.llmModel;
+  $('llmContextLines').value = (s.llmContextLines === undefined || s.llmContextLines === null) ? 8 : s.llmContextLines;
+  $('llmTargetLang').value = s.llmTargetLang || 'English';
 }
 
 async function saveSettings(silent) {

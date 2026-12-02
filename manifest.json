@@ -24,11 +24,7 @@
   "description": "Captures the active tab's audio and sends it, chunk by chunk, to your own local Whisper server (OpenAI-compatible). No cloud transcription, no account, no minute limit.",
   "host_permissions": [
     "http://localhost/*",
-    "http://127.0.0.1/*",
-    "http://ai-i.server.adhome.home/*",
-    "http://*.adhome.home/*",
-    "http://10.0.253.30/*",
-    "https://*/*"
+    "http://127.0.0.1/*"
   ],
   "icons": {
     "128": "icon128.png",
@@ -44,7 +40,7 @@
     "scripting",
     "offscreen"
   ],
-  "version": "1.0.15",
+  "version": "1.0.25",
   "web_accessible_resources": [
     {
       "matches": [

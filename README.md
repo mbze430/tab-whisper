@@ -1,7 +1,5 @@
 # Tab Whisper — Local Tab Audio to Whisper
 
-> **Firefox version:** see the [`firefox/`](firefox/) folder — same features (dB gate, hallucination blocklist, 500 fallback), but built on `captureStream()` instead of `tabCapture`, so it only works on pages with a real `<video>`/`<audio>` element. Install as a temporary add-on via `about:debugging`.
-
 A Chrome MV3 extension that captures the **active tab's audio** and feeds it,
 in chunks, to **your own local Whisper server**. No cloud transcription,
 no account, no 20-minutes-a-month freemium timer.
@@ -67,11 +65,9 @@ you enter, so you only need to get the transcriptions URL right.
 
 If your OpenWebUI is on a different host/port (e.g. another machine on
 your LAN, `http://192.168.x.x:8080`), put that host/port in the URL.
-The manifest allows `localhost` and `127.0.0.1`. If your server is on a
-different LAN host, add that host to `host_permissions` in `manifest.json`
+The manifest allows `localhost` and `127.0.0.1` only. If your server is
+on another LAN host, add it to `host_permissions` in `manifest.json`
 and reload the extension.
-scheme/host, add it to `host_permissions` in `manifest.json` and reload
-the extension.
 
 ### whisper.cpp / faster-whisper server
 
@@ -87,7 +83,7 @@ the model field entirely; some require an exact local model name).
 ## Test it — in this order
 
 1. **YouTube first (controlled test).** Open a Russian-language YouTube
-   video in Chrome, make sure you can hear it, click the extension →
+   video in Firefox, make sure you can hear it, click the extension →
    **Start capturing this tab**. Within ~10 s + Whisper inference time
    you should see English lines in the overlay and in the popup history.
    If nothing appears, check the popup status line — it reports the
@@ -97,8 +93,51 @@ the model field entirely; some require an exact local model name).
    *that* tab. Live speech is messier than a recorded video (music,
    overlapping talk, BRB screens) — expect occasional empty chunks
    (skipped automatically if < 1 KB) and imperfect sentences.
-3. **Then the real room.** Same steps. Keep the captured tab active:
-   tabCapture only works on the active tab in its window.
+3. **Then the real room.** Same steps. Keep the page's media element
+   playing: captureStream taps the page's `<video>` / `<audio>`, so if
+   the player rebuilds, the extension re-attaches automatically.
+
+## v1.0.25 — LLM target language picker (Dec 1, 2026)
+
+- New popup field "Translate to (LLM output language)": any language name your LLM knows — English (default), Russian, Spanish, Romanian, Chinese... The prompt, the trailing cue, and the overlay tag (`[Russian (LLM)]`) all follow it. The skip gate now compares the detected source code against the target code, so lines already in the target language are never sent (before it hardcoded English — an English source line would have been skipped even when the target was Russian).
+
+## v1.0.24 — First Start died, second stayed solid (Dec 1, 2026)
+
+- Root cause: the background stopped the capture on ANY URL change in the tab (`tabs.onUpdated` + `changeInfo.url`). Cam pages settle their URL (redirect, hash/state) shortly after load — the first Start died when the settle landed, the second Start (page settled) stayed solid. The listener is removed: a real navigation needs no stop here, the tabCapture stream ends and the offscreen liveness check fatals with solid red Dropped instead.
+- Ruled out by the Chrome docs: the offscreen document is NOT auto-closed — only the `AUDIO_PLAYBACK` reason has a 30s lifetime limit; `USER_MEDIA` (what this uses) has none.
+
+## v1.0.23 — Overlay capture-state dot (Dec 1, 2026)
+
+- The overlay header now has a status dot: **green solid = Ready** (armed, hearing nothing right now), **blinking red = Listening** (audio above the dB gate, chunk sent to Whisper), **blinking red/blue = LLM** (a translation call is in flight), **solid red = Dropped**, grey = Stopped/Idle, amber = Waiting/Reconnecting. Hover the dot for the detail (e.g. the drop reason).
+- A dead stream used to freeze the transcript with no notice at all. Two fixes: the offscreen doc now fails loud when the tabCapture stream has no live audio track (solid red Dropped with the reason, instead of spinning forever on empty blobs), and a heartbeat watchdog flips the dot to Dropped if no recorder cycle arrives for 3 chunk intervals.
+
+## v1.0.22 — LLM switched to plain /v1/completions (Dec 1, 2026)
+
+- Test B passed, Test A failed: the chat endpoint wraps the prompt in the model's think template and it reasons for the full 15s timeout on every call — `enable_thinking: false` is ignored both top-level and in `chat_template_kwargs`. Plain `/v1/completions` has no chat template, so the model just outputs the translation (first token " Lord"). `callLlm` now sends a raw `prompt` with `max_tokens: 256` and `stop: ['\n']`, and parses `choices[0].text`. A stored `/v1/chat/completions` URL is auto-rewritten to `/v1/completions`; the default is now `http://localhost:8080/v1/completions`.
+
+## v1.0.21 — LLM model lookup timeout (Dec 1, 2026)
+
+- `resolveLlmModel()` (GET /v1/models) had no timeout — a hung lookup stalled `callLlm` silently forever: no error, no status line, looked like the LLM was never called. Now 5s, then falls back to the configured model.
+
+## v1.0.20 — Popup label (Dec 1, 2026)
+
+- Whisper server fieldset now reads "Local Whisper Server (All Private)".
+
+## v1.0.19 — LLM reasoning burn fix (Nov 30, 2026)
+
+- The LLM pass never completed because a local 30B model generates at ~13 tok/s and its reasoning channel burned the whole 1024-token budget thinking: a test hit 30s with 315 tokens generated and no answer yet (a full budget is ~79s), so the extension's 15s timeout fired every time. The request now sends `enable_thinking: false` and the system prompt says to answer directly with no reasoning/thinking/`<think>` block. A one-line translation is ~30 tokens, ~5s total. If the server ignores the field, the prompt instruction is the fallback. Static checks only — test on your own setup.
+
+## v1.0.18 — LLM language-detection fix (Nov 30, 2026)
+
+- The v1.0.17 language lock is gone. It latched onto the first chunk — in a room playing English music that was `en` — then tagged every later line with the locked language, so Russian speech arrived as `[English]` and was never sent to the LLM, and it could never switch because speech/music alternate and every English music chunk reset the pending counter. Each line now uses its own chunk's Whisper detection, with a script veto: Cyrillic text Whisper called `en` is treated as Russian. Static checks only — test on your own setup.
+
+## v1.0.17 — LLM idiom pass (Nov 30, 2026)
+
+- New toggle, in the popup and in the overlay ⚙ panel: "LLM idiomatic English", off by default. When on, Whisper switches to Transcribe (auto-detect, same language it hears) and each original line + the last 8 lines as context is sent to your own LLM (`/v1/chat/completions`, URL and model editable in the popup exactly like the Whisper URL — defaults are localhost placeholders; the model id is auto-discovered via `GET /v1/models`). The overlay shows the original line first, then swaps in the LLM English in place ~1–2s later. LLM timeout/fail (15s) keeps the original line and never blocks. Language locked after the first detection and only switched after 2 confident chunks (lock removed in v1.0.18 — see above). Per-request temp 0.2, max_tokens 1024 (a reasoning model's channel eats small budgets). Clean translation prompt only — no persona prompt. Direct to your LLM, no proxy. Test on your own setup.
+
+## v1.0.16 — Hide skipped-chunk messages (Nov 25, 2026)
+
+- New checkbox, in the overlay ⚙ panel and in the popup: "Show skipped quiet chunk messages", on by default. Uncheck it and the `» Skipped quiet chunk (peak -40.3 dB < -37 dB) — not sent to Whisper.` lines stop appearing. Quiet chunks are still skipped — only the message is hidden. Applies on the next Start.
 
 ## v1.0.15 — Overlay ⚙ settings (Nov 25, 2026)
 
@@ -134,8 +173,9 @@ Ported back from the Firefox fork (which diverged Nov 25):
 
 - **Desktop Chrome only.** No Android, no Firefox (MV3 + tabCapture differ).
 - **Active tab only.** Switching tabs stops the audio feed for the
-  captured tab; navigating the captured tab or closing it stops capture
-  cleanly (the extension stops and reports it in the popup).
+  captured tab; closing it stops capture cleanly. Navigating the tab
+  no longer stops it — the tab-level stream rides through URL changes,
+  and a real navigation that ends the audio shows Dropped in the overlay.
 - **Latency ≈ chunk length + Whisper inference.** At 10 s chunks, expect
   roughly 12–20 s behind live speech on a local GPU box, longer on CPU.
   This is a live *translation* feed, not a real-time conversation — you
@@ -171,7 +211,7 @@ Ported back from the Firefox fork (which diverged Nov 25):
 
 | File | Role |
 |---|---|
-| `manifest.json` | MV3 manifest: `tabCapture`, `activeTab`, `storage`, `scripting`, `offscreen` permissions; host permissions for localhost / LAN Whisper hosts. |
+| `manifest.json` | MV3 manifest: `tabCapture`, `activeTab`, `storage`, `scripting`, `offscreen` permissions; host permissions for localhost only (add your LAN host to the manifest if your server is not local). |
 | `background.js` | Service worker: state, start/stop, offscreen lifecycle, transcript history (max 200), overlay injection, tab-close/navigation cleanup. |
 | `offscreen.html` / `offscreen.js` | Offscreen document: `tabCapture.capture()` + `MediaRecorder` chunking + POST to Whisper. This is where audio is actually captured — a service worker cannot do MediaRecorder. |
 | `popup.html` / `popup.js` / `popup.css` | Popup: Start/Stop, Whisper settings (URL, key, model, language, task, chunk seconds, overlay toggle), live status, transcript history with Copy all / Clear. |

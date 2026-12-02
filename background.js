@@ -10,14 +10,29 @@ const OFFSCREEN_REASON = 'USER_MEDIA';
 const MAX_HISTORY = 200;
 
 const DEFAULT_SETTINGS = {
-  whisperUrl: 'http://10.0.253.30:10300/v1/audio/transcriptions',
+  whisperUrl: 'http://localhost:8080/v1/audio/transcriptions',
   apiKey: '',
   model: 'whisper-1',
   language: 'ru',
   task: 'translate', // 'translate' = Russian speech -> English text; 'transcribe' = Russian text
   chunkSeconds: 10,
   overlayEnabled: true,
-  minDb: -40
+  minDb: -40,
+  showSkipped: true,
+  // LLM idiom pass (v1.0.17): default OFF. When on, Whisper is forced to
+  // transcribe (auto-detect, same language) and each original line is
+  // sent to the user's own LLM for an idiomatic translation. llmUrl /
+  // llmModel are user-editable in the popup, exactly like the Whisper
+  // URL — defaults below are localhost placeholders. Fill in your own
+  // server; the model id is auto-discovered from GET /v1/models when
+  // the server answers, and this field is the fallback.
+  llmEnabled: false,
+  llmUrl: 'http://localhost:8080/v1/completions',
+  llmModel: '',
+  llmContextLines: 8,
+  // LLM target language (v1.0.25): any language name the user types in
+  // the popup — "Russian", "Spanish", "Romanian"... default English.
+  llmTargetLang: 'English'
 };
 
 let capturing = false;
@@ -30,6 +45,17 @@ async function getSettings() {
 
 async function setState(patch) {
   await chrome.storage.local.set({ state: { capturing, tabId: capturingTabId, ...(patch || {}) } });
+}
+
+// Capture-state dot (v1.0.23): push the overlay's header state —
+// green solid ready, blinking red listening, blinking red/blue LLM,
+// solid red dropped, grey stopped. Best-effort: the overlay may not
+// be injected (chrome:// pages) or the tab may be gone.
+async function sendCaptureState(tabId, state, detail, extra) {
+  if (tabId === null || tabId === undefined) return;
+  try {
+    await chrome.tabs.sendMessage(tabId, { type: 'capture-state', state, detail: detail || '', ...(extra || {}) });
+  } catch (e) { /* overlay not there — capture still works */ }
 }
 
 async function ensureOffscreen() {
@@ -105,11 +131,13 @@ async function startCapture(tabId) {
     return { ok: false, error: (reply && reply.error) || 'Offscreen capture failed to start.' };
   }
   await setState({});
+  await sendCaptureState(tabId, 'ready', '', { chunkSeconds: settings.chunkSeconds });
   return { ok: true };
 }
 
 async function stopCapture() {
   if (!capturing) return { ok: true };
+  const tabId = capturingTabId;
   try {
     await chrome.runtime.sendMessage({ type: 'offscreen-stop' });
   } catch (e) { /* offscreen may already be gone */ }
@@ -117,6 +145,7 @@ async function stopCapture() {
   capturing = false;
   capturingTabId = null;
   await setState({ stoppedAt: Date.now(), error: '' });
+  await sendCaptureState(tabId, 'stopped');
   return { ok: true };
 }
 
@@ -129,6 +158,22 @@ async function appendTranscript(line) {
   // Push live to the overlay in the captured tab.
   if (capturingTabId !== null) {
     chrome.tabs.sendMessage(capturingTabId, { type: 'transcript', line }).catch(() => {});
+  }
+}
+
+// LLM pass (v1.0.17): replace one stored/overlay line in place with its
+// idiomatic English version. Matched by chunk index — the overlay and
+// the popup history both keep the same chunk, so one update fixes both.
+async function updateTranscript(line) {
+  const stored = await chrome.storage.local.get('transcript');
+  const history = stored.transcript || [];
+  const i = history.findIndex((l) => l.chunk === line.chunk);
+  if (i >= 0) {
+    history[i] = { ...history[i], ...line };
+    await chrome.storage.local.set({ transcript: history });
+  }
+  if (capturingTabId !== null) {
+    chrome.tabs.sendMessage(capturingTabId, { type: 'transcript-update', line }).catch(() => {});
   }
 }
 
@@ -149,13 +194,39 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       await appendTranscript(msg.line);
       return sendResponse({ ok: true });
     }
+    if (msg.type === 'offscreen-transcript-update') {
+      await updateTranscript(msg.line);
+      return sendResponse({ ok: true });
+    }
     if (msg.type === 'offscreen-error') {
       // A fatal capture error (e.g. tab already captured, no audio).
       // Keep the state visible in the popup; do not silently restart.
+      // v1.0.23: also tell the overlay — solid red Dropped with the
+      // reason — a dead stream used to freeze the transcript silently.
+      const tabId = capturingTabId;
+      const err = msg.error || 'Capture error.';
       capturing = false;
       capturingTabId = null;
-      await setState({ error: msg.error || 'Capture error.' });
+      await setState({ error: err });
       await closeOffscreen();
+      await sendCaptureState(tabId, 'dropped', err);
+      return sendResponse({ ok: true });
+    }
+    if (msg.type === 'offscreen-heartbeat') {
+      // One per recorder cycle (~chunkSeconds) — proves the capture
+      // loop is alive even through quiet stretches. Relayed to the
+      // overlay's watchdog; a missing heartbeat flips the dot to Dropped.
+      if (capturingTabId !== null) {
+        chrome.tabs.sendMessage(capturingTabId, { type: 'capture-heartbeat' }).catch(() => {});
+      }
+      return sendResponse({ ok: true });
+    }
+    if (msg.type === 'offscreen-state') {
+      // Listening / ready / LLM transitions computed in the offscreen
+      // doc (it owns the dB gate and the LLM calls). Relayed as-is.
+      if (capturingTabId !== null) {
+        chrome.tabs.sendMessage(capturingTabId, { type: 'capture-state', state: msg.state, detail: msg.detail || '' }).catch(() => {});
+      }
       return sendResponse({ ok: true });
     }
     if (msg.type === 'offscreen-status') {
@@ -183,12 +254,15 @@ chrome.commands.onCommand.addListener(async (command) => {
   await startCapture(tab.id);
 });
 
-// If the captured tab is closed / navigated away, stop cleanly.
+// If the captured tab is closed, stop cleanly.
+// v1.0.24: the old tabs.onUpdated auto-stop is GONE — it stopped the
+// capture on ANY url change, and cam pages settle their URL (redirect,
+// hash/state) shortly after load. First Start died when the settle
+// landed; second Start (page settled) stayed solid. A real navigation
+// needs no stop here: the tabCapture stream ends, the offscreen
+// liveness check fatals, and the dot goes solid red Dropped.
 chrome.tabs.onRemoved.addListener((tabId) => {
   if (tabId === capturingTabId) stopCapture();
-});
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (tabId === capturingTabId && changeInfo.url) stopCapture();
 });
 
 // Reset stale "capturing" state on extension reload / browser restart.

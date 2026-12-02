@@ -11,6 +11,56 @@
   let visible = true;
   let lines = [];
 
+  // Capture-state dot (v1.0.23) — the notification the overlay never
+  // had: a dead stream used to freeze the transcript with no notice.
+  // Green solid = ready (armed, hearing nothing right now), blinking
+  // red = listening (audio above the gate, chunk sent to Whisper),
+  // blinking red/blue = an LLM translation is in flight, solid red =
+  // dropped, grey = stopped/idle, amber = waiting/reconnecting.
+  let captureState = 'idle';
+  let lastAudioState = 'ready';
+  let lastBeat = 0;
+  let chunkMs = 10000;
+  let watchdogDropped = false;
+  let watchdogTimer = null;
+
+  const CAPTURE_LABELS = { idle: 'Idle', ready: 'Ready', listening: 'Listening', llm: 'LLM', reconnecting: 'Reconnecting', waiting: 'Waiting', dropped: 'Dropped', stopped: 'Stopped' };
+  const CAPTURE_DOTS = { idle: 'tw-dot-idle', ready: 'tw-dot-ready', listening: 'tw-dot-listening', llm: 'tw-dot-llm', reconnecting: 'tw-dot-warn', waiting: 'tw-dot-warn', dropped: 'tw-dot-dead', stopped: 'tw-dot-idle' };
+
+  function setCaptureState(state, detail) {
+    captureState = state;
+    if (state === 'ready' || state === 'listening' || state === 'llm') lastAudioState = state;
+    if (state !== 'dropped') watchdogDropped = false;
+    const el = build();
+    const pill = el && el.querySelector('#tw-status');
+    if (!pill) return;
+    const dot = pill.querySelector('.tw-dot');
+    const label = pill.querySelector('.tw-state-text');
+    if (dot) dot.className = 'tw-dot ' + (CAPTURE_DOTS[state] || 'tw-dot-idle');
+    if (label) label.textContent = CAPTURE_LABELS[state] || state;
+    pill.title = detail ? ('Capture: ' + state + ' — ' + detail) : ('Capture: ' + state);
+    startWatchdog();
+  }
+
+  // Heartbeat: any sign of life from the capture loop resets the
+  // watchdog. A heartbeat after a watchdog drop restores the last
+  // known audio state — the loop is alive again.
+  function beat() {
+    lastBeat = Date.now();
+    if (watchdogDropped) { watchdogDropped = false; setCaptureState(lastAudioState); }
+    startWatchdog();
+  }
+
+  function startWatchdog() {
+    if (watchdogTimer) return;
+    watchdogTimer = setInterval(() => {
+      if ((captureState === 'ready' || captureState === 'listening' || captureState === 'llm') && lastBeat > 0 && Date.now() - lastBeat > Math.max(25000, chunkMs * 3)) {
+        watchdogDropped = true;
+        setCaptureState('dropped', 'No audio chunks for ' + Math.round((Date.now() - lastBeat) / 1000) + 's — the capture loop may have died. Stop and Start again.');
+      }
+    }, 5000);
+  }
+
   function build() {
     let el = document.getElementById(OVERLAY_ID);
     if (el) return el;
@@ -19,6 +69,7 @@
     el.innerHTML =
       '<div class="tw-header">' +
         '<span class="tw-title">Tab Whisper — live English</span>' +
+        '<span class="tw-status" id="tw-status" title="Capture: idle"><span class="tw-dot tw-dot-idle"></span><span class="tw-state-text">Idle</span></span>' +
         '<button type="button" class="tw-btn" id="tw-bottom" title="Jump to latest line">↓ Bottom</button>' +
         '<button type="button" class="tw-btn" id="tw-toggle" title="Hide/show transcript">Hide</button>' +
         '<button type="button" class="tw-btn" id="tw-gear" title="Sensitivity — ignore chunks quieter than (dB)">⚙</button>' +
@@ -31,6 +82,8 @@
         '<span class="tw-note">Saved — applies on next Start.</span><br>' +
         '<label>Chunk (seconds) <input type="number" id="tw-chunk" min="3" max="60" step="1" value="10" style="width:52px"></label> ' +
         '<span class="tw-note">3–60s, 10s default. Shorter = faster lines, less accurate.</span>' +
+        '<br><label><input type="checkbox" id="tw-showskipped" checked> Show skipped quiet chunk messages</label>' +
+        '<br><label><input type="checkbox" id="tw-llm"> LLM idiomatic translation</label> <span class="tw-note">Applies on next Start.</span>' +
       '</div>';
     document.body.appendChild(el);
     // Firefox parity: per-button bubble-phase listeners were swallowed
@@ -58,6 +111,10 @@
             slider.value = cur; val.textContent = cur;
             const chunk = el.querySelector('#tw-chunk');
             if (chunk) chunk.value = (stored.settings && typeof stored.settings.chunkSeconds === 'number') ? stored.settings.chunkSeconds : 10;
+            const sk = el.querySelector('#tw-showskipped');
+            if (sk) sk.checked = !(stored.settings && stored.settings.showSkipped === false);
+            const llmBox = el.querySelector('#tw-llm');
+            if (llmBox) llmBox.checked = !!(stored.settings && stored.settings.llmEnabled === true);
           });
         }
       } else if (btn.id === 'tw-toggle') {
@@ -115,6 +172,26 @@
         });
       });
     }
+    const skipBox = el.querySelector('#tw-showskipped');
+    if (skipBox) {
+      skipBox.addEventListener('change', () => {
+        chrome.storage.local.get('settings', (stored) => {
+          const s = { ...(stored.settings || {}), showSkipped: skipBox.checked };
+          chrome.storage.local.set({ settings: s });
+        });
+      });
+    }
+    // LLM toggle (v1.0.17): same pattern as showSkipped — popup checkbox
+    // + overlay gear, default off, applies on next Start.
+    const llmBox = el.querySelector('#tw-llm');
+    if (llmBox) {
+      llmBox.addEventListener('change', () => {
+        chrome.storage.local.get('settings', (stored) => {
+          const s = { ...(stored.settings || {}), llmEnabled: llmBox.checked };
+          chrome.storage.local.set({ settings: s });
+        });
+      });
+    }
     // Sensitivity slider (v1.0.15): live label on input, save on change.
     const slider = el.querySelector('#tw-dbslider');
     const dbval = el.querySelector('#tw-dbval');
@@ -157,6 +234,16 @@
     render();
   }
 
+  // LLM pass (v1.0.17): swap one line in place with its idiomatic
+  // English version, matched by chunk index. If the line isn't in the
+  // overlay yet (popup history only), there is nothing to swap.
+  function updateLine(line) {
+    const i = lines.findIndex((l) => l.chunk === line.chunk);
+    if (i < 0) return;
+    lines[i] = { ...lines[i], ...line };
+    render();
+  }
+
   function showStatus(text) {
     const el = build();
     if (!el) return;
@@ -171,10 +258,24 @@
 
   chrome.runtime.onMessage.addListener((msg) => {
     if (msg.type === 'transcript' && msg.line) {
+      beat();
       showLine(msg.line);
     }
+    if (msg.type === 'transcript-update' && msg.line) {
+      beat();
+      updateLine(msg.line);
+    }
     if (msg.type === 'status' && msg.text) {
+      beat();
       showStatus(msg.text);
+    }
+    if (msg.type === 'capture-state' && msg.state) {
+      beat();
+      if (msg.chunkSeconds) chunkMs = Math.max(3, Math.min(60, Number(msg.chunkSeconds) || 10)) * 1000;
+      setCaptureState(msg.state, msg.detail || '');
+    }
+    if (msg.type === 'capture-heartbeat') {
+      beat();
     }
   });
 

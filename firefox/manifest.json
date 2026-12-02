@@ -25,7 +25,6 @@
         "content.js"
       ],
       "matches": [
-        "<all_urls>"
       ],
       "run_at": "document_idle"
     }
@@ -42,15 +41,10 @@
     "activeTab",
     "tabs",
     "storage",
-    "<all_urls>",
     "http://localhost/*",
-    "http://127.0.0.1/*",
-    "http://ai-i.server.adhome.home/*",
-    "http://*.adhome.home/*",
-    "http://10.0.253.30/*",
-    "https://*/*"
+    "http://127.0.0.1/*"
   ],
-  "version": "1.0.14",
+  "version": "1.0.26",
   "commands": {
     "toggle-capture": {
       "suggested_key": {

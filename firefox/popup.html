@@ -18,7 +18,7 @@
   <p class="hint">Captures the <b>active tab's</b> audio only. Start it on the tab that is playing sound, and keep that tab active / in focus.</p>
 
   <fieldset>
-    <legend>Whisper server (yours — nothing is sent elsewhere)</legend>
+    <legend>Local Whisper Server (All Private)</legend>
     <label>Endpoint URL
       <input id="whisperUrl" type="text" spellcheck="false"
         placeholder="http://localhost:8080/v1/audio/transcriptions">
@@ -46,6 +46,7 @@
     <div class="grid">
       <label>Ignore chunks quieter than (dB)
         <input id="minDb" type="number" min="-60" max="-10" step="1" value="-40">
+        <label><input id="showSkipped" type="checkbox" checked> Show skipped quiet chunk messages</label>
       </label>
       <label>&nbsp;
         <span class="hint">-40 skips silence. -30 is stricter. Music is loud, so it still passes — use the blocklist below for that.</span>
@@ -60,6 +61,29 @@
     <label class="check"><input id="overlayEnabled" type="checkbox"> Show live transcript overlay on the page</label>
     <button id="saveBtn" class="secondary">Save settings</button>
     <div id="saveMsg" class="hint"></div>
+  </fieldset>
+
+  <fieldset>
+    <legend>LLM idiom pass — optional, off by default (v1.0.16)</legend>
+    <label class="check"><input id="llmEnabled" type="checkbox"> Send each line to my LLM for idiomatic translation (fixes idioms/slang Whisper translates literally)</label>
+    <p class="hint">When on, Whisper switches to Transcribe (auto-detect, same language it hears) instead of Translate, and the original line is sent with the last few lines as context to the LLM below. The overlay shows the original line first, then swaps in the LLM translation ~1–2s later. If the LLM times out or fails, the original line stays — it never blocks the live feed. Lines already in the target language are never sent to the LLM.</p>
+    <label>Translate to (LLM output language)
+      <input id="llmTargetLang" type="text" spellcheck="false" placeholder="English">
+    </label>
+    <p class="hint">Any language your LLM knows — English, Russian, Spanish, Romanian, Chinese... The LLM translates into this language instead of English. Type the language name; the tag in the overlay becomes e.g. <code>[Russian (LLM)]</code>.</p>
+    <label>LLM endpoint URL
+      <input id="llmUrl" type="text" spellcheck="false"
+        placeholder="http://localhost:8080/v1/completions">
+    </label>
+    <p class="hint">OpenAI-compatible <code>/v1/completions</code> endpoint — your own llama.cpp / OpenWebUI / local server, same pattern as the Whisper URL above. A bare host (<code>http://host:8080</code>) or <code>/v1</code> base works too, the extension appends the path. No Anna/persona prompt is used — the extension sends a clean translation prompt only.</p>
+    <label>LLM model
+      <input id="llmModel" type="text" spellcheck="false" placeholder="your-model-name">
+    </label>
+    <p class="hint">Model name as your LLM server reports it (<code>GET /v1/models</code>). The extension also auto-discovers it from <code>/v1/models</code> at capture start and uses that if it answers — this field is the fallback.</p>
+    <label>Context lines
+      <input id="llmContextLines" type="number" min="1" max="20" step="1" value="8">
+    </label>
+    <p class="hint">How many previous original-language lines to send with each new line, so idioms get their context. 8 default, 1–20.</p>
   </fieldset>
 
   <h2>Transcript <button id="clearBtn" class="mini">Clear</button> <button id="copyBtn" class="mini">Copy all</button></h2>

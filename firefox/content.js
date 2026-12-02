@@ -38,7 +38,7 @@ function sendMsg(msg) {
 //
 // Chunking / Whisper POST is identical to Chrome v1.0.9: 10s cycles
 // (one standalone WebM per cycle), temperature 0, NO VAD (v1.0.9:
-// vad_filter killed real Russian speech over music in Lady--M's room).
+// vad_filter killed real Russian speech over music in a live room).
 // Translate falls back to transcriptions once on 404/405.
 
 (function () {
@@ -48,13 +48,81 @@ function sendMsg(msg) {
   // ---------- overlay (same UI as Chrome v1.0.9) ----------
   // FIX: only the TOP frame builds an overlay. With all_frames:true the
   // video iframe got its own copy, fixed-positioned inside a narrow
-  // frame — clipped off the right edge, stuck there (the red-arrow strip
-  // in Johnny's screenshot). Capture still runs in the iframe; its
+  // frame — clipped off the right edge, stuck there. Capture still runs
+  // in the iframe; its
   // transcript lines are relayed via the background to this top overlay.
   const IS_TOP = (window.self === window.top);
   const OVERLAY_ID = 'tab-whisper-overlay';
   let visible = true;
   let lines = [];
+
+  // Capture-state dot (v1.0.24) — the notification the overlay never
+  // had: a dead stream used to freeze the transcript with no notice.
+  // Green solid = ready (armed, hearing nothing right now), blinking
+  // red = listening (audio above the gate, chunk sent to Whisper),
+  // blinking red/blue = an LLM translation is in flight, solid red =
+  // dropped, grey = stopped/idle, amber = waiting/reconnecting.
+  // Same script owns capture and overlay here, so state is set
+  // directly — no background relay like Chrome.
+  let captureState = 'idle';
+  let lastAudioState = 'ready';
+  let lastBeat = 0;
+  let chunkMs = 10000;
+  let watchdogDropped = false;
+  let watchdogTimer = null;
+  let audioState = 'ready';
+  let llmInflight = 0;
+  let lastPushedState = '';
+
+  const CAPTURE_LABELS = { idle: 'Idle', ready: 'Ready', listening: 'Listening', llm: 'LLM', reconnecting: 'Reconnecting', waiting: 'Waiting', dropped: 'Dropped', stopped: 'Stopped' };
+  const CAPTURE_DOTS = { idle: 'tw-dot-idle', ready: 'tw-dot-ready', listening: 'tw-dot-listening', llm: 'tw-dot-llm', reconnecting: 'tw-dot-warn', waiting: 'tw-dot-warn', dropped: 'tw-dot-dead', stopped: 'tw-dot-idle' };
+
+  function setCaptureState(state, detail) {
+    captureState = state;
+    lastPushedState = state;
+    if (state === 'ready' || state === 'listening' || state === 'llm') lastAudioState = state;
+    if (state !== 'dropped') watchdogDropped = false;
+    const el = build();
+    const pill = el && el.querySelector('#tw-status');
+    if (!pill) return;
+    const dot = pill.querySelector('.tw-dot');
+    const label = pill.querySelector('.tw-state-text');
+    if (dot) dot.className = 'tw-dot ' + (CAPTURE_DOTS[state] || 'tw-dot-idle');
+    if (label) label.textContent = CAPTURE_LABELS[state] || state;
+    pill.title = detail ? ('Capture: ' + state + ' — ' + detail) : ('Capture: ' + state);
+    startWatchdog();
+  }
+
+  // Displayed state is 'llm' while any translation call is in flight,
+  // else audioState. Only applied on change. Also relayed via the
+  // background — the capturing frame may be an iframe, and the overlay
+  // lives in the top frame.
+  function pushCaptureState() {
+    const computed = llmInflight > 0 ? 'llm' : audioState;
+    if (computed === lastPushedState) return;
+    lastPushedState = computed;
+    setCaptureState(computed);
+    sendMsg({ type: 'tw-state', state: computed });
+  }
+
+  // Heartbeat: any sign of life from the capture loop resets the
+  // watchdog. A heartbeat after a watchdog drop restores the last
+  // known audio state — the loop is alive again.
+  function beat() {
+    lastBeat = Date.now();
+    if (watchdogDropped) { watchdogDropped = false; setCaptureState(lastAudioState); }
+    startWatchdog();
+  }
+
+  function startWatchdog() {
+    if (watchdogTimer) return;
+    watchdogTimer = setInterval(() => {
+      if ((captureState === 'ready' || captureState === 'listening' || captureState === 'llm') && lastBeat > 0 && Date.now() - lastBeat > Math.max(25000, chunkMs * 3)) {
+        watchdogDropped = true;
+        setCaptureState('dropped', 'No audio chunks for ' + Math.round((Date.now() - lastBeat) / 1000) + 's — the capture loop may have died. Stop and Start again.');
+      }
+    }, 5000);
+  }
 
   function build() {
     if (!IS_TOP) return null;
@@ -65,6 +133,7 @@ function sendMsg(msg) {
     el.innerHTML =
       '<div class="tw-header">' +
         '<span class="tw-title">Tab Whisper — live English (Firefox)</span>' +
+        '<span class="tw-status" id="tw-status" title="Capture: idle"><span class="tw-dot tw-dot-idle"></span><span class="tw-state-text">Idle</span></span>' +
         '<button type="button" class="tw-btn" id="tw-bottom" title="Jump to latest line">↓ Bottom</button>' +
         '<button type="button" class="tw-btn" id="tw-toggle" title="Hide/show transcript">Hide</button>' +
         '<button type="button" class="tw-btn" id="tw-gear" title="Sensitivity — ignore chunks quieter than (dB)">⚙</button>' +
@@ -77,6 +146,8 @@ function sendMsg(msg) {
         '<span class="tw-note">Saved — applies on next Start.</span><br>' +
         '<label>Chunk (seconds) <input type="number" id="tw-chunk" min="3" max="60" step="1" value="10" style="width:52px"></label> ' +
         '<span class="tw-note">3–60s, 10s default. Shorter = faster lines, less accurate.</span>' +
+        '<br><label><input type="checkbox" id="tw-showskipped" checked> Show skipped quiet chunk messages</label>' +
+        '<br><label><input type="checkbox" id="tw-llm"> LLM idiomatic translation</label> <span class="tw-note">Applies on next Start.</span>' +
       '</div>';
     document.body.appendChild(el);
     // FIX: per-button bubble-phase listeners were swallowed on cam
@@ -105,6 +176,10 @@ function sendMsg(msg) {
             slider.value = cur; val.textContent = cur;
             const chunk = el.querySelector('#tw-chunk');
             if (chunk) chunk.value = (typeof s.chunkSeconds === 'number') ? s.chunkSeconds : 10;
+            const sk = el.querySelector('#tw-showskipped');
+            if (sk) sk.checked = s.showSkipped !== false;
+            const llmBox = el.querySelector('#tw-llm');
+            if (llmBox) llmBox.checked = s.llmEnabled === true;
           });
         }
       } else if (btn.id === 'tw-toggle') {
@@ -165,6 +240,20 @@ function sendMsg(msg) {
         storageGet('settings').then((stored) => storageSet({ settings: { ...(stored.settings || {}), chunkSeconds: v } }));
       });
     }
+    const skipBox = el.querySelector('#tw-showskipped');
+    if (skipBox) {
+      skipBox.addEventListener('change', () => {
+        storageGet('settings').then((stored) => storageSet({ settings: { ...(stored.settings || {}), showSkipped: skipBox.checked } }));
+      });
+    }
+    // LLM toggle (v1.0.16): same pattern as showSkipped — popup checkbox
+    // + overlay gear, default off, applies on next Start.
+    const llmBox = el.querySelector('#tw-llm');
+    if (llmBox) {
+      llmBox.addEventListener('change', () => {
+        storageGet('settings').then((stored) => storageSet({ settings: { ...(stored.settings || {}), llmEnabled: llmBox.checked } }));
+      });
+    }
     return el;
   }
 
@@ -186,11 +275,23 @@ function sendMsg(msg) {
 
   function showLine(line) {
     if (!IS_TOP) return; // iframe: background relays the line to the top frame
+    beat();
     const last = lines[lines.length - 1];
     if (last && last.chunk === line.chunk && last.text === line.text) return; // already shown
     lines.push(line);
     if (lines.length > 50) lines.shift();
     build();
+    render();
+  }
+
+  // LLM pass (v1.0.16): swap one line in place with its idiomatic
+  // English version, matched by chunk index.
+  function updateLine(line) {
+    if (!IS_TOP) return;
+    beat();
+    const i = lines.findIndex((l) => l.chunk === line.chunk);
+    if (i < 0) return;
+    lines[i] = { ...lines[i], ...line };
     render();
   }
 
@@ -205,6 +306,15 @@ function sendMsg(msg) {
   let inFlight = 0;
   let translateFallbackTried = false;
   let stopped = true;
+  // LLM idiom pass (v1.0.16, direct to the user's own LLM — no proxy,
+  // no Anna persona): rolling buffer of original-language lines and a
+  // cached model id from GET /v1/models. v1.0.17: the language lock is
+  // gone — it latched onto the first chunk (English music) and then
+  // tagged every later line with the locked language, so Russian speech
+  // came through as [English] and was never sent to the LLM.
+  let llmContext = [];
+  let llmModelResolved = null;
+  let llmErrorShown = false;
   // Hallucination blocklist: phrases Whisper invents on music/silence.
   // Exact-match only (case-insensitive, punctuation-insensitive).
   const HALLUCINATIONS = [
@@ -230,6 +340,23 @@ const LANGUAGE_NAMES = {
 function languageName(code) {
   if (!code) return '';
   return LANGUAGE_NAMES[code.toLowerCase()] || code.toUpperCase();
+}
+
+// LLM target language (v1.0.26): the user types any language name in the
+// popup ("Russian", "Spanish", "Romanian"...), default English. The name
+// goes into the prompt as-is; the code is resolved by reverse lookup so
+// the skip gate can compare codes. Unknown name -> '' -> nothing is
+// skipped (every line is sent; the LLM just translates into the name).
+function llmTargetName() {
+  const name = (settings.llmTargetLang || 'English').trim();
+  return name || 'English';
+}
+function llmTargetCode() {
+  const name = llmTargetName().toLowerCase();
+  for (const code in LANGUAGE_NAMES) {
+    if (LANGUAGE_NAMES[code].toLowerCase() === name) return code;
+  }
+  return '';
 }
   // dB gate state: peak dBFS in the current chunk, sampled from an
   // AnalyserNode tapped off the audio stream.
@@ -270,6 +397,7 @@ function languageName(code) {
 
   function status(text) {
     console.log('[TabWhisper FF]', text);
+    beat();
     sendMsg({ type: 'tw-status', status: text });
     // Visible on the page too, so you can see what it is doing / stuck on
     // without opening devtools.
@@ -289,6 +417,7 @@ function languageName(code) {
   function fatal(error) {
     console.error('[TabWhisper FF] FATAL:', error);
     status('ERROR: ' + error);
+    setCaptureState('dropped', error);
     stopInternal();
     sendMsg({ type: 'tw-error', error });
   }
@@ -305,10 +434,104 @@ function languageName(code) {
     return base + '/v1/audio/' + want;
   }
 
+  // LLM idiom pass (v1.0.16) — direct POST to the user's own LLM,
+  // OpenAI-compatible /v1/completions (plain, NOT chat — v1.0.23).
+  // URL and model are user-editable in the popup, exactly like the
+  // Whisper URL.
+  function llmUrlFor(configuredUrl) {
+    let base = (configuredUrl || '').trim().replace(/\/+$/, '');
+    if (!base) base = 'http://localhost:8080/v1/completions';
+    if (base.endsWith('/v1/completions') || base.endsWith('/api/v1/completions')) return base;
+    // v1.0.23: a stored /v1/chat/completions URL (the old default) is
+    // rewritten to /v1/completions — the chat endpoint is dead for this
+    // use, see callLlm.
+    if (base.endsWith('/v1/chat/completions') || base.endsWith('/api/v1/chat/completions')) return base.replace(/\/chat\/completions$/, '/completions');
+    if (base.endsWith('/v1/chat') || base.endsWith('/api/v1/chat')) return base.replace(/\/chat$/, '/completions');
+    if (base.endsWith('/v1') || base.endsWith('/api/v1')) return base + '/completions';
+    return base + '/v1/completions';
+  }
+
+  function llmModelsUrl(configuredUrl) {
+    const completionsUrl = llmUrlFor(configuredUrl);
+    return completionsUrl.replace(/\/completions$/, '/models');
+  }
+
+  // Resolve the model id the server actually reports (GET /v1/models),
+  // once per capture. llama.cpp with no --alias reports the full file
+  // path — the model id as your server reports it (GET /v1/models).
+  async function resolveLlmModel() {
+    if (llmModelResolved) return llmModelResolved;
+    llmModelResolved = settings.llmModel || '';
+    // v1.0.22: 5s timeout — without one a hung GET stalls callLlm
+    // silently forever (no error, no status line, looks like the LLM is
+    // never called). Fall back to the configured model on timeout.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const res = await fetch(llmModelsUrl(settings.llmUrl), { method: 'GET', signal: controller.signal });
+      if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        const id = data && data.data && data.data[0] && data.data[0].id;
+        if (id) llmModelResolved = id;
+      }
+    } catch (e) { /* use the configured model */ }
+    finally { clearTimeout(timer); }
+    return llmModelResolved;
+  }
+
+  // Translate one original-language line to the user's target language
+  // (default idiomatic English).
+  // v1.0.23: plain /v1/completions, NOT /v1/chat/completions. The chat
+  // endpoint wraps the prompt in the model's think template, and reasoning
+  // models burn the whole 15s timeout on every call — enable_thinking:
+  // false (top-level AND chat_template_kwargs) are both ignored, proven
+  // Dec 1, 2026 (reasoning_content "Г" in the second chunk either way).
+  // Completions has no chat template, so the model just outputs the
+  // translation (verified Dec 1: first token " Lord"). max_tokens 256 is
+  // plenty with no reasoning to burn; stop at newline keeps it to one line.
+  // Clean translation prompt only — NOT Anna's persona prompt.
+  async function callLlm(originalText, lang, contextLines) {
+    const url = llmUrlFor(settings.llmUrl);
+    const model = await resolveLlmModel();
+    const langName = languageName(lang);
+    const target = llmTargetName();
+    const context = (contextLines || []).map((l) => l.text).join('\n');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model,
+          prompt: 'Translate this ' + langName + ' (' + lang + ') to natural, idiomatic ' + target + '. Preserve idioms and slang as meaning, not word for word. If an idiom has no ' + target + ' equivalent, give its meaning in plain ' + target + '. Return only the translation.' + (context ? '\n\nPrevious lines for context:\n' + context + '\n\nLine to translate:\n' : '\n\n') + originalText + '\n\n' + target + ':',
+          temperature: 0.2,
+          top_p: 0.9,
+          max_tokens: 256,
+          stop: ['\n']
+        }),
+        signal: controller.signal
+      });
+      if (!res.ok) throw new Error('LLM HTTP ' + res.status);
+      const data = await res.json().catch(() => ({}));
+      const out = data && data.choices && data.choices[0] && data.choices[0].text;
+      const text = (out || '').trim();
+      if (!text) throw new Error('LLM returned empty content');
+      return text;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function postChunk(blob, index) {
     if (stopped) return;
     inFlight++;
-    const url = endpointFor(settings.task, settings.whisperUrl);
+    // LLM pass (v1.0.16): when on, Whisper is forced to transcribe
+    // (auto-detect, same language it hears) — translate mode would give
+    // literal English with no Russian source left for the LLM to fix.
+    const llmOn = !!(settings && settings.llmEnabled === true);
+    const effectiveTask = llmOn ? 'transcribe' : settings.task;
+    const url = endpointFor(effectiveTask, settings.whisperUrl);
     const form = new FormData();
     form.append('file', blob, 'chunk-' + index + '.webm');
     form.append('model', settings.model || 'whisper-1');
@@ -316,7 +539,8 @@ function languageName(code) {
     // returns the auto-detected source language. Standard OpenAI, supported
     // by fedirz faster-whisper-server.
     form.append('response_format', 'verbose_json');
-    if (settings.task === 'transcribe' && settings.language) form.append('language', settings.language);
+    // No language param when the LLM pass is on: auto-detect is the point.
+    if (effectiveTask === 'transcribe' && settings.language && !llmOn) form.append('language', settings.language);
     form.append('temperature', '0');
     // NO VAD (v1.0.9) — see header.
     const headers = {};
@@ -329,10 +553,10 @@ function languageName(code) {
         // Fall back to transcriptions on 404/405 (endpoint not implemented)
         // AND on 500 (server crashed on this chunk — usually language
         // detection on a silent/music-only chunk, or the model OOMing
-        // against Glimmer on GPU 0). Transcriptions is the same model,
+        // against the LLM on GPU 0). Transcriptions is the same model,
         // just without the translate step, so it usually succeeds where
         // translations 500s. You get Russian text instead of nothing.
-        if ((res.status === 404 || res.status === 405 || res.status === 500) && settings.task === 'translate' && !translateFallbackTried) {
+        if ((res.status === 404 || res.status === 405 || res.status === 500) && settings.task === 'translate' && !llmOn && !translateFallbackTried) {
           translateFallbackTried = true;
           settings.task = 'transcribe';
           status('Translations endpoint ' + res.status + ' on this server — falling back to transcriptions (Russian text), keep capturing. Check docker logs whisper-openai for the 500 cause.');
@@ -345,17 +569,58 @@ function languageName(code) {
       const data = await res.json().catch(() => ({}));
       const text = (data.text || '').trim();
       const lang = (data.language || '').toLowerCase();
+      // Per-chunk language (v1.0.17 fix): the v1.0.16 lock latched onto
+      // the first chunk — in a room playing English music that was 'en' —
+      // and then tagged every later line with the locked language. Russian
+      // speech arrived tagged [English] and the LLM gate (locked !== 'en')
+      // skipped it, and the lock could never switch: speech/music
+      // alternate, and every English music chunk reset the pending
+      // counter, so 'ru' never got 2 chunks in a row. Each line now uses
+      // its own chunk's detection, with a script veto: Cyrillic text
+      // Whisper called 'en' is Russian (short/noisy chunks mis-detect).
+      let lineLang = lang;
+      if (/[\u0400-\u04FF]/.test(text)) {
+        if (!['ru', 'uk', 'bg', 'sr', 'mk'].includes(lineLang)) lineLang = 'ru';
+      }
       if (text && isHallucination(text)) {
         console.log('[TabWhisper FF] dropped hallucination:', text);
         return;
       }
       if (text && text.toLowerCase() !== '[silence]') {
-        const line = { at: new Date().toISOString(), chunk: index, text, language: lang || undefined, languageName: lang ? languageName(lang) : undefined };
+        const line = { at: new Date().toISOString(), chunk: index, text, language: lineLang || undefined, languageName: lineLang ? languageName(lineLang) : undefined };
+        // Show the original-language line immediately — it never stalls.
+        // NOTE: with one transcribe call there is no literal English to
+        // show first. The LLM translation swaps in, in place, when it
+        // returns. A second Whisper call just for literal English would
+        // double GPU load on your server — not done.
         // Do NOT showLine() here: the background relays this line back
         // to the top frame, which renders it. Rendering here too =
         // every line doubled in the overlay (popup history was single
         // because the background only appends once).
         sendMsg({ type: 'tw-transcript', line });
+        if (llmOn && lineLang && lineLang !== llmTargetCode()) {
+          const maxCtx = Math.max(1, Math.min(20, Number(settings.llmContextLines) || 8));
+          llmContext.push({ text, language: lineLang });
+          while (llmContext.length > maxCtx) llmContext.shift();
+          const contextForCall = llmContext.slice(0, -1);
+          llmInflight++;
+          pushCaptureState();
+          callLlm(text, lineLang, contextForCall).then((llmText) => {
+            if (stopped) return;
+            sendMsg({
+              type: 'tw-transcript-update',
+              line: { ...line, text: llmText, language: llmTargetCode() || undefined, languageName: llmTargetName() + ' (LLM)', llm: true, originalText: text }
+            });
+          }).catch((e) => {
+            // Never block the live feed on the LLM. One status line per
+            // capture session, then stay silent — the original line stays.
+            if (!llmErrorShown) {
+              llmErrorShown = true;
+              status('LLM at ' + llmUrlFor(settings.llmUrl) + ' failed (' + e.message + ') — staying on the original text. Check the LLM URL / model in the popup.');
+            }
+            console.log('[TabWhisper FF] LLM failed for chunk', index, ':', e.message);
+          }).finally(() => { llmInflight--; pushCaptureState(); });
+        }
       }
     } catch (e) {
       status('Whisper unreachable at ' + url + ': ' + e.message + '. Is your local Whisper server running?');
@@ -382,6 +647,46 @@ function languageName(code) {
     currentEl = null;
   }
 
+  // Auto re-attach (v1.0.19): the captureStream() tracks die when the
+  // page replaces the <video> element, reloads its source (HLS level
+  // switch / error recovery), or the element otherwise stops — the
+  // stream goes inactive a few seconds into a capture and the next
+  // MediaRecorder.start() throws "The MediaStream is inactive". The
+  // old code fatalled there, ending the capture until a manual Stop +
+  // Start. Now a dead stream re-attaches to the current best element
+  // instead; only repeated failure gives up. attachEpoch guards against
+  // a stale cycle's onstop/onended tearing down a fresh attach.
+  let reattachFails = 0;
+  let attachEpoch = 0;
+  function streamAlive(s) {
+    if (!s || !s.active) return false;
+    const t = s.getAudioTracks();
+    return t.length > 0 && t.some((tr) => tr.readyState === 'live');
+  }
+  function reattach(reason) {
+    if (stopped || !stream) return; // already re-attaching / stopped
+    try { if (chunkTimer) clearTimeout(chunkTimer); } catch (e) {}
+    chunkTimer = null;
+    // Do NOT stop() the recorder here — its onstop fires async and
+    // would re-enter reattach; just drop the reference.
+    mediaRecorder = null;
+    stopGate();
+    stream = null;
+    currentEl = null;
+    reattachFails++;
+    if (reattachFails > 5) {
+      fatal('Video stream kept dying (' + reason + ') — gave up after 5 re-attaches. Stop and Start again, or check whether the page replaced its <video> element.');
+      return;
+    }
+    status('Video stream died (' + reason + ') — re-attaching… (attempt ' + reattachFails + ')');
+    setCaptureState('reconnecting', 'Video stream died — re-attaching (attempt ' + reattachFails + ')');
+    if (!tryAttach()) {
+      // No playable element right now — watch for one (up to 60s).
+      status('No playable <video>/<audio> right now — watching for one.');
+      startWatching();
+    }
+  }
+
   function collectMedia(root, out) {
     if (!root) return;
     try {
@@ -404,6 +709,9 @@ function languageName(code) {
         if (!el.paused && !el.ended && el.readyState >= 2) s += 10;
         if (el.tagName === 'VIDEO') s += 5;
         if (el.videoWidth > 0 || el.clientWidth > 200) s += 2;
+        // Main player is the big one — a small preview/ad <video> scores
+        // lower, so we don't attach to an element that dies in seconds.
+        s += Math.min(8, (el.clientWidth || 0) / 100);
         return s;
       };
       return score(b) - score(a);
@@ -428,19 +736,35 @@ function languageName(code) {
     // because tabCapture gives audio-only.
     const audioStream = new MediaStream(audioTracks);
     console.log('[TabWhisper FF] audio-only stream:', audioTracks.length, 'audio tracks, dropped', stream.getVideoTracks().length, 'video tracks');
+    // v1.0.19: if the page replaces the element / reloads its source,
+    // the tracks end — re-attach instead of dying on the next cycle.
+    const myEpoch = ++attachEpoch;
+    audioTracks.forEach((tr) => {
+      try { tr.onended = () => { if (!stopped && myEpoch === attachEpoch) reattach('audio track ended'); }; } catch (e) {}
+    });
     startGate(audioStream);
     const chunkMs = Math.max(3, Math.min(60, Number(settings.chunkSeconds) || 10)) * 1000;
     const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', ''];
     const mimeType = candidates.find((m) => { try { return !m || MediaRecorder.isTypeSupported(m); } catch (e) { return false; } }) || '';
     function recordCycle() {
       if (stopped) return;
+      beat();
+      sendMsg({ type: 'tw-heartbeat' });
+      // Stream died since the last cycle (element replaced / source
+      // reloaded / track ended)? Re-attach instead of dying here.
+      // Epoch guard: a stale cycle's onstop must not tear down a
+      // fresh attach that already replaced this stream.
+      if (!streamAlive(audioStream)) { if (myEpoch === attachEpoch) reattach('stream inactive'); return; }
       chunkBlobs = [];
       chunkPeakDb = -Infinity; // reset dB peak for this chunk
       try {
         mediaRecorder = mimeType ? new MediaRecorder(audioStream, { mimeType }) : new MediaRecorder(audioStream);
       } catch (e) { fatal('MediaRecorder failed: ' + e.message); return; }
       mediaRecorder.ondataavailable = (event) => { if (event.data && event.data.size) chunkBlobs.push(event.data); };
-      mediaRecorder.onerror = (event) => { fatal('MediaRecorder error: ' + (event.error ? event.error.message : 'unknown')); };
+      mediaRecorder.onerror = (event) => {
+        if (!streamAlive(audioStream)) { if (myEpoch === attachEpoch) reattach('recorder error: ' + (event.error ? event.error.message : 'unknown')); return; }
+        fatal('MediaRecorder error: ' + (event.error ? event.error.message : 'unknown'));
+      };
       mediaRecorder.onstop = () => {
         if (stopped) return;
         const blob = new Blob(chunkBlobs, { type: mimeType || 'audio/webm' });
@@ -450,26 +774,40 @@ function languageName(code) {
           // hallucinates "Thanks for watching!" / "Продолжение следует..."
           const minDb = (settings && typeof settings.minDb === 'number') ? settings.minDb : -40;
           if (chunkPeakDb < minDb) {
-            status('Skipped quiet chunk (peak ' + (chunkPeakDb === -Infinity ? '-inf' : chunkPeakDb.toFixed(1)) + ' dB < ' + minDb + ' dB) — not sent to Whisper.');
+            // v1.0.15: suppressible via showSkipped setting (overlay gear /
+            // popup checkbox). Chunks are still skipped — only the » line is hidden.
+            if (!settings || settings.showSkipped !== false) status('Skipped quiet chunk (peak ' + (chunkPeakDb === -Infinity ? '-inf' : chunkPeakDb.toFixed(1)) + ' dB < ' + minDb + ' dB) — not sent to Whisper.');
+            audioState = 'ready'; pushCaptureState();
             recordCycle();
             return;
           }
           const index = chunkIndex++;
           postChunk(blob, index);
+          audioState = 'listening'; pushCaptureState();
+        } else {
+          // Tiny/empty blob — stream alive but no audio in this chunk.
+          audioState = 'ready'; pushCaptureState();
         }
         recordCycle();
       };
       try {
         mediaRecorder.start();
+        reattachFails = 0; // a clean start = we're alive again
+        if (captureState === 'reconnecting' || captureState === 'waiting') { audioState = 'ready'; pushCaptureState(); }
         chunkTimer = setTimeout(() => {
           try { if (mediaRecorder && mediaRecorder.state === 'recording') mediaRecorder.stop(); } catch (e) {}
         }, chunkMs);
-      } catch (e) { fatal('MediaRecorder start failed: ' + e.message); return; }
+      } catch (e) {
+        if (!streamAlive(audioStream)) { if (myEpoch === attachEpoch) reattach('MediaRecorder start failed: ' + e.message); return; }
+        fatal('MediaRecorder start failed: ' + e.message); return;
+      }
     }
     recordCycle();
     if (stopped) return; // recordCycle failed fatally — don't claim we're capturing
     console.log('[TabWhisper FF] RECORDING started, mime=', mimeType);
-    status('Capturing <' + el.tagName.toLowerCase() + '> audio via captureStream(), ' + (chunkMs / 1000) + 's chunks -> ' + endpointFor(settings.task, settings.whisperUrl));
+    // LLM pass (v1.0.16): show the endpoint actually used — transcribe,
+    // not translate, when the LLM toggle is on.
+    status('Capturing <' + el.tagName.toLowerCase() + '> audio via captureStream(), ' + (chunkMs / 1000) + 's chunks -> ' + endpointFor(settings.llmEnabled === true ? 'transcribe' : settings.task, settings.whisperUrl) + (settings.llmEnabled === true ? ' + LLM ' + llmUrlFor(settings.llmUrl) : ''));
   }
 
   function tryAttach() {
@@ -502,7 +840,17 @@ function languageName(code) {
   }
 
   function startWatching() {
-    // Live pages load their <video> late. Watch for up to 60s.
+    // Live pages load their <video> late, and players rebuild the
+    // element / iframe mid-stream. Watch until Stop — NEVER fatal here.
+    // v1.0.20 fatalled after 60s, and a frame that never had any media
+    // (top frame / ad iframe) poisoned the background state with that
+    // error even while another frame was capturing fine — a healthy
+    // capture showed "No playable element after 60s" at the 60s mark.
+    // Guard: a re-attach can call this while a watch is already running.
+    try { if (observer) observer.disconnect(); } catch (e) {}
+    observer = null;
+    try { if (watchTimer) clearInterval(watchTimer); } catch (e) {}
+    watchTimer = null;
     let waited = 0;
     try {
       observer = new MutationObserver(() => { tryAttach(); });
@@ -511,11 +859,11 @@ function languageName(code) {
     watchTimer = setInterval(() => {
       waited += 1;
       if (tryAttach()) { clearInterval(watchTimer); watchTimer = null; }
-      else if (waited >= 60) {
-        clearInterval(watchTimer); watchTimer = null;
-        if (observer) observer.disconnect();
-        stopInternal();
-        fatal('No playable <video>/<audio> element found in this tab after 60s. Firefox cannot capture tab audio without one — open a page that is actually playing video/audio and try again.');
+      else if (waited === 60) {
+        // Notice only — keep watching. The element may appear late
+        // (slow player, reconnect), and a frame with no media must
+        // never kill a capture running in another frame.
+        status('Still no playable <video>/<audio> after 60s — open a page that is actually playing video/audio. Still watching…');
       }
     }, 1000);
   }
@@ -528,10 +876,21 @@ function languageName(code) {
     capturing = true;
     chunkIndex = 0;
     translateFallbackTried = false;
+    // LLM pass state (v1.0.16): fresh per capture.
+    llmContext = [];
+    llmModelResolved = null;
+    llmErrorShown = false;
     if (settings.overlayEnabled !== false) build();
+    chunkMs = Math.max(3, Math.min(60, Number(settings.chunkSeconds) || 10)) * 1000;
     if (!tryAttach()) {
-      status('No <video>/<audio> playing yet — watching for one (up to 60s). Start the stream/video if it is paused.');
+      // Only the top frame shows Waiting — an iframe that captures
+      // pushes Ready/Listening via relay and overwrites it.
+      if (IS_TOP) setCaptureState('waiting', 'No playable media yet — watching for one.');
+      status('No <video>/<audio> playing yet — watching for one. Start the stream/video if it is paused.');
       startWatching();
+    } else {
+      audioState = 'ready';
+      pushCaptureState();
     }
     return { ok: true };
   }
@@ -539,12 +898,27 @@ function languageName(code) {
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     (async () => {
       if (msg.type === 'tw-start') { console.log('[TabWhisper FF] runtime tw-start'); return sendResponse(await start(msg.settings)); }
-      if (msg.type === 'tw-stop') { stopInternal(); return sendResponse({ ok: true }); }
-      if (msg.type === 'transcript' && msg.line) { showLine(msg.line); return sendResponse({ ok: true }); }
+      if (msg.type === 'tw-stop') { stopInternal(); setCaptureState('stopped'); return sendResponse({ ok: true }); }
+      if (msg.type === 'transcript' && msg.line) { beat(); showLine(msg.line); return sendResponse({ ok: true }); }
+      if (msg.type === 'transcript-update' && msg.line) { beat(); updateLine(msg.line); return sendResponse({ ok: true }); }
+      if (msg.type === 'capture-state' && msg.state) { beat(); if (msg.chunkSeconds) chunkMs = Math.max(3, Math.min(60, Number(msg.chunkSeconds) || 10)) * 1000; setCaptureState(msg.state, msg.detail || ''); return sendResponse({ ok: true }); }
+      if (msg.type === 'capture-heartbeat') { beat(); return sendResponse({ ok: true }); }
       return sendResponse({ ok: false, error: 'Unknown message: ' + msg.type });
     })();
     return true;
   });
+
+  // v1.0.21: late frames never got tw-start — tabs.sendMessage only
+  // reaches frames that exist at send time, so an iframe created or
+  // reloaded after Start (player rebuild) loads a fresh content script
+  // that knows nothing, and the capture silently dies with it. Ask the
+  // background on load whether this tab is supposed to be capturing.
+  try {
+    const hello = runtimeSend({ type: 'tw-hello' });
+    if (hello && hello.then) hello.then((res) => {
+      if (res && res.start && !capturing) start(res.settings);
+    }).catch(() => {});
+  } catch (e) {}
 
   // v1.0.13: NO unconditional build on load. The old code built the
   // overlay on EVERY top frame as soon as the content script was

@@ -49,7 +49,14 @@ const DEFAULT_SETTINGS = {
   llmContextLines: 8,
   // LLM target language (v1.0.26): any language name the user types in
   // the popup — "Russian", "Spanish", "Romanian"... default English.
-  llmTargetLang: 'English'
+  llmTargetLang: 'English',
+  // LLM "additional prompt" (v1.0.37): free-text instructions the
+  // user adds in the popup, appended to every LLM call after the built-in
+  // instruction — tune the translation for their own target language,
+  // keep a style, or fix a model habit. Empty by default.
+  llmExtraPrompt: '',
+  // Statistics bar (v1.0.28): overlay Whisper + LLM numbers, off by default.
+  showStats: false
 };
 
 let capturing = false;
@@ -72,7 +79,23 @@ async function getSettings() {
 }
 
 async function setState(patch) {
-  await storageSet({ state: { capturing, tabId: capturingTabId, ...(patch || {}) } });
+  await storageSet({ state: { capturing, tabId: capturingTabId, url: capturingUrl, ...(patch || {}) } });
+}
+
+// v1.0.27: storage is the source of truth for capture state (Chrome
+// v1.0.26). This background is persistent so memory usually survives,
+// but a stale stored flag must still be clearable by Stop, and
+// onRemoved/onUpdated must work even if memory was ever wiped.
+async function loadState() {
+  try {
+    const stored = await storageGet('state');
+    const s = stored.state || {};
+    if (s.capturing) {
+      capturing = true;
+      capturingTabId = (s.tabId === undefined || s.tabId === null) ? null : s.tabId;
+      if (s.url) capturingUrl = s.url;
+    }
+  } catch (e) { /* storage unreadable — memory stands */ }
 }
 
 // Capture-state dot (v1.0.24): push the overlay's header state.
@@ -129,10 +152,13 @@ async function startCapture(tabId) {
 }
 
 async function stopCapture() {
+  await loadState();
   if (!capturing) return { ok: true };
   const tabId = capturingTabId;
+  // Clear state FIRST (storage + memory) — see Chrome v1.0.26.
   capturing = false;
   capturingTabId = null;
+  capturingUrl = '';
   await setState({ stoppedAt: Date.now(), error: '' });
   if (tabId !== null) {
     try { await ( _browser ? _browser.tabs.sendMessage(tabId, { type: 'tw-stop' }) : new Promise((res) => chrome.tabs.sendMessage(tabId, { type: 'tw-stop' }, () => res())) ); } catch (e) { /* tab gone */ }
@@ -158,14 +184,39 @@ async function appendTranscript(line) {
   }
 }
 
+
+// v1.0.38/40: match a swap to its line by capture id, not chunk alone.
+// chunk resets to 0 on every Start while history persists across
+// captures, so chunk-only matching landed a swap on an earlier
+// capture's same-index line (Dec 2 transcript: [Japanese] "Секунду"
+// -> "__________" — a Russian line wearing a Japanese tag inherited
+// from an earlier capture). Lines stamped with an id/capture match
+// exactly; legacy lines with neither fall back to chunk-only so
+// pre-fix history still swaps instead of breaking.
+function findLineIndex(list, line) {
+  if (line && line.id) return list.findIndex((l) => l.id === line.id);
+  if (line && line.capture) return list.findIndex((l) => l.capture === line.capture && l.chunk === line.chunk);
+  return list.findIndex((l) => l.chunk === line.chunk);
+}
+function sameLine(a, b) {
+  if (!a || !b) return false;
+  if (a.id && b.id) return a.id === b.id;
+  if (a.capture && b.capture) return a.capture === b.capture && a.chunk === b.chunk;
+  return a.chunk === b.chunk;
+}
+
 // LLM pass (v1.0.16): replace one stored/overlay line in place with
-// its idiomatic English version, matched by chunk index.
+// its idiomatic English version, matched by capture id (v1.0.40).
 async function updateTranscript(line) {
   const stored = await storageGet('transcript');
   const history = stored.transcript || [];
-  const i = history.findIndex((l) => l.chunk === line.chunk);
+  const i = findLineIndex(history, line);
   if (i >= 0) {
-    history[i] = { ...history[i], ...line };
+    const prev = history[i];
+    // Save Transcript in the popup (v1.0.33): keep the source
+    // language name — the update overwrites languageName with the target,
+    // and the saved file tags the original with its source language.
+    history[i] = { ...prev, ...line, originalLanguageName: prev.originalLanguageName || prev.languageName };
     await storageSet({ transcript: history });
   }
   if (capturingTabId !== null) {
@@ -178,6 +229,7 @@ async function updateTranscript(line) {
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
+    await loadState();
     if (msg.type === 'popup-start') {
       const [tab] = _browser ? await _browser.tabs.query({ active: true, currentWindow: true }) : await new Promise((res) => chrome.tabs.query({ active: true, currentWindow: true }, res));
       if (!tab || tab.id === undefined) return sendResponse({ ok: false, error: 'No active tab found.' });
@@ -230,6 +282,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       await tabsSend(capturingTabId, { type: 'capture-heartbeat' });
       return sendResponse({ ok: true });
     }
+    if (msg.type === 'tw-stats') {
+      // Statistics bar (v1.0.28): relay the capturing frame's numbers
+      // to the top-frame overlay (same path as transcript lines).
+      await tabsSend(capturingTabId, { type: 'stats', stats: msg.stats });
+      return sendResponse({ ok: true });
+    }
     if (msg.type === 'tw-status') {
       await setState({ offscreen: msg.status || '' });
       return sendResponse({ ok: true });
@@ -246,6 +304,7 @@ const _commands = (_browser && _browser.commands) ? _browser.commands : chrome.c
 if (_commands && _commands.onCommand) {
   _commands.onCommand.addListener(async (command) => {
     if (command !== 'toggle-capture') return;
+    await loadState();
     if (capturing) { await stopCapture(); return; }
     const [tab] = _browser ? await _browser.tabs.query({ active: true, currentWindow: true }) : await new Promise((res) => chrome.tabs.query({ active: true, currentWindow: true }, res));
     if (!tab || tab.id === undefined) return;
@@ -261,11 +320,20 @@ if (_commands && _commands.onCommand) {
 // stops it; hash/query churn keeps capturing. (Chrome dropped the
 // listener entirely in v1.0.24 — tabCapture is tab-level and its
 // stream-end fatal covers real navigations.)
+// v1.0.27: loadState() first — storage is the source of truth
+// (Chrome v1.0.26); the stored URL is restored too, so the
+// real-navigation check still works after any restart.
 chrome.tabs.onRemoved.addListener((tabId) => {
-  if (tabId === capturingTabId) stopCapture();
+  (async () => {
+    await loadState();
+    if (tabId === capturingTabId) await stopCapture();
+  })();
 });
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (tabId === capturingTabId && changeInfo.url && capturingUrl && !samePage(changeInfo.url, capturingUrl)) stopCapture();
+  (async () => {
+    await loadState();
+    if (tabId === capturingTabId && changeInfo.url && capturingUrl && !samePage(changeInfo.url, capturingUrl)) await stopCapture();
+  })();
 });
 
 chrome.runtime.onStartup.addListener(async () => {

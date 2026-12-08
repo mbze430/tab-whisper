@@ -59,6 +59,7 @@
       </select>
     </label>
     <label class="check"><input id="overlayEnabled" type="checkbox"> Show live transcript overlay on the page</label>
+    <label class="check"><input id="showStats" type="checkbox"> Show statistics bar in the overlay (Whisper + LLM speed, counts, lost calls)</label>
     <button id="saveBtn" class="secondary">Save settings</button>
     <div id="saveMsg" class="hint"></div>
   </fieldset>
@@ -75,7 +76,7 @@
       <input id="llmUrl" type="text" spellcheck="false"
         placeholder="http://localhost:8080/v1/completions">
     </label>
-    <p class="hint">OpenAI-compatible <code>/v1/completions</code> endpoint — your own llama.cpp / OpenWebUI / local server, same pattern as the Whisper URL above. A bare host (<code>http://host:8080</code>) or <code>/v1</code> base works too, the extension appends the path. No Anna/persona prompt is used — the extension sends a clean translation prompt only.</p>
+    <p class="hint">OpenAI-compatible <code>/v1/completions</code> endpoint — your own local server (OpenWebUI or any OpenAI-compatible server), same pattern as the Whisper URL above. A bare host (<code>http://host:8080</code>) or <code>/v1</code> base works too, the extension appends the path. No Anna/persona prompt is used — the extension sends a clean translation prompt only.</p>
     <label>LLM model
       <input id="llmModel" type="text" spellcheck="false" placeholder="your-model-name">
     </label>
@@ -84,9 +85,14 @@
       <input id="llmContextLines" type="number" min="1" max="20" step="1" value="8">
     </label>
     <p class="hint">How many previous original-language lines to send with each new line, so idioms get their context. 8 default, 1–20.</p>
+    <label>Additional instructions for the LLM <span class="opt">(optional)</span>
+      <textarea id="llmExtraPrompt" rows="3" spellcheck="false" placeholder="e.g. Keep all profanity. Use informal address. Translate song lyrics literally."></textarea>
+    </label>
+    <p class="hint">Your own words, added to every LLM call after the built-in instruction — tune the translation for your target language, keep a style, or fix a habit the model has. Leave it blank for the default.</p>
   </fieldset>
 
-  <h2>Transcript <button id="clearBtn" class="mini">Clear</button> <button id="copyBtn" class="mini">Copy all</button></h2>
+  <h2>Transcript <button id="clearBtn" class="mini">Clear</button> <button id="copyBtn" class="mini">Copy all</button> <button id="saveTranscriptBtn" class="mini">Save .txt</button></h2>
+  <div class="saveopts"><label><input id="saveWhisper" type="checkbox" checked> Whisper — original lines</label> <label><input id="saveLlm" type="checkbox" checked> LLM — translation lines</label></div>
   <div id="history" class="history"><div class="empty">No transcript yet. Start capture on a tab with Russian speech.</div></div>
 
   <p class="foot">Local only: audio chunks go to the URL above, nowhere else. No account, no minute limit — the limit is your own Whisper server's speed.</p>

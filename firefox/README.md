@@ -8,6 +8,15 @@ Built for: watching a Russian-speaking live stream in desktop Chrome and
 reading the English translation live, using a local Whisper (via OpenWebUI /
 whisper.cpp / faster-whisper) that you already run.
 
+## TRUE closed-loop privacy
+
+Tab Whisper is a closed loop: tab audio goes to **your** Whisper server, the transcript goes to **your** LLM server, and the translation comes back to **your** screen. Nothing in the loop touches Google, Meta, Anthropic, or any datacenter — no cloud transcription, no cloud translation, no account, no telemetry, no analytics. Once a datacenter has your audio, it's high visibility and fair game for training or whatever else; here, nobody else ever gets it.
+
+- The extension's only network calls are to the two server URLs you configure (Whisper transcriptions + LLM completions/models). It has no server of its own and phones home to nobody.
+- Defaults are localhost placeholders — out of the box, nothing is sent anywhere until you enter a server and press Start.
+- Transcript history lives in local extension storage on your machine, and Save Transcript is a local file download. Nothing is uploaded, ever.
+- **Warning — cloud breaks the loop:** you *can* point the URLs at a cloud Whisper or LLM service — the extension won't stop you — but the moment you do, that service has your audio and your transcript, and the closed-loop privacy is gone. That is your choice, not ours. Keep both URLs on localhost or your own LAN to stay closed-loop.
+
 ## What it does
 
 1. Click **Start capturing this tab** in the popup. The extension calls
@@ -31,7 +40,7 @@ whisper.cpp / faster-whisper) that you already run.
 4. Pin the extension (puzzle icon → pin “Tab Whisper”).
 
 No build step, no npm, no remote code. The only network traffic is the
-POST to the Whisper URL you configure.
+POSTs to the Whisper and LLM URLs you configure.
 
 ## Point it at your Whisper
 
@@ -48,6 +57,8 @@ Fill in yours:
 | Task | **Translate** (default, Russian → English) or **Transcribe**. |
 | Chunk (seconds) | 10 by default. Shorter = lower latency, more Whisper calls, worse context. Longer = better sentences, more lag. |
 | Overlay | Show/hide the on-page live transcript. |
+
+> **Warning:** you can point the Endpoint URL at a cloud Whisper service and it will work — but that service then hears your audio, and the closed-loop privacy in the section above is broken. Same for the LLM URL in the popup's LLM fieldset: a cloud LLM gets your transcript. Keep both on localhost or your own LAN to stay closed-loop.
 
 ### OpenWebUI
 
@@ -82,7 +93,7 @@ the model field entirely; some require an exact local model name).
 ## Test it — in this order
 
 1. **YouTube first (controlled test).** Open a Russian-language YouTube
-   video in Firefox, make sure you can hear it, click the extension →
+   video in Chrome, make sure you can hear it, click the extension →
    **Start capturing this tab**. Within ~10 s + Whisper inference time
    you should see English lines in the overlay and in the popup history.
    If nothing appears, check the popup status line — it reports the
@@ -92,9 +103,86 @@ the model field entirely; some require an exact local model name).
    *that* tab. Live speech is messier than a recorded video (music,
    overlapping talk, BRB screens) — expect occasional empty chunks
    (skipped automatically if < 1 KB) and imperfect sentences.
-3. **Then the real room.** Same steps. Keep the page's media element
-   playing: captureStream taps the page's `<video>` / `<audio>`, so if
-   the player rebuilds, the extension re-attaches automatically.
+3. **Then the real room.** Same steps. Keep the captured tab active:
+   tabCapture only works on the active tab in its window.
+
+## v1.0.44 — Validator rejects slash-separated alternative lists (Dec 3, 2026)
+
+- **The LLM validator now rejects "A / B / C" alternative lists.** Same fix as Chrome v1.0.42: an output is rejected when splitting on " / " yields 2+ segments of 3+ words each, with the same one retry, then the original stays. Token pairs like "and/or", "AC/DC" and "10 / 20", and short ranges like "5 / 6 pm", pass — they have a segment under 3 words.
+
+## v1.0.43 — Save .txt downloads from the popup (Dec 3, 2026)
+
+- **Save .txt now downloads from the popup, not the background.** Same fix as Chrome v1.0.41: the Save As dialogue needs a user gesture, which only the popup click has. The popup now calls the downloads API directly with a `data:` URL, so the dialogue appears and the download survives the popup closing. Real errors now surface as "Save failed".
+
+## v1.0.42 — LLM validator rejects explanatory outputs (Dec 3, 2026)
+
+The model sometimes annotates instead of translating — fluent meta-commentary like "(or: You were with Igor Negoda.) — the phrase is a sign-off, literally ..." (Dec 3, same sign-off translated twice 60s apart). The guard sentence and the junk checks can't catch fluent text, so the validator now also rejects parenthetical alternatives, dash-led explanations, "literally" + a quote, and single-word labels ("Song" for a song title). Rejected outputs get the same one retry as other degenerate output, then the original stays.
+
+## v1.0.41 — Drop punctuation-only lines + guard against repeating earlier lines (Dec 3, 2026)
+
+Two findings from the Dec 3 transcript (Firefox v1.0.40): silence comes back as a lone "." on many chunks, and the LLM re-translated the 12:49:56 line for the 12:51:55 fragment instead of translating the fragment — the model repeating an earlier context line, now that the unique line ids rule out a swap landing on the wrong line. Lines that normalize to empty are now dropped like any other hallucination, and the LLM instruction adds: translate only the line to translate, do not repeat or re-translate an earlier line from the context.
+
+## v1.0.40 — Unique line id + LLM degenerate-output retry (Dec 2, 2026)
+
+Two fixes from the Dec 2 transcript analysis (`tab-whisper-2026-12-02-1512.txt`):
+
+- **Swaps now match by capture id, not chunk alone.** `chunk` resets to 0 on every Start while history persists across captures, so a swap could land on an earlier capture's same-index line — the smoking gun was [Japanese] "Секунду" → "__________", a Russian line wearing a Japanese tag inherited from an earlier capture. Every line is now stamped `id: captureId + ':' + chunk` (captureId fresh on every Start); all swap sites (background history + overlay) match by id, with chunk-only fallback only for legacy lines that have no id. Chunk numbering, stats, and save format are unchanged.
+- **LLM degenerate output is rejected and retried once.** The v1.0.37 guard sentence didn't hold — the model still answered "?" (15:06:01), "(blank)" (15:06:10), and "__________" (14:58:27). Before swapping in, the client now rejects empty / punctuation-only / underscores-only / literal "(blank)" output and retries once with the same prompt and a fresh 15s budget. If the retry is also junk, the original line stays and it counts as failed (not lost, unless it was a timeout/truncation, as before). Legitimate short translations ("Yes.", "Hi!") still pass. No new prompt sentence.
+
+## v1.0.39 — Scrollbar in the overlay settings panel (Dec 2, 2026)
+
+The gear panel (sensitivity, chunk length, LLM toggle, stats toggle, caption colors) had grown taller than the overlay, and the overlay clips overflow — so the caption colors and Reset button at the bottom were unreachable. The panel is now a scrolling region like the transcript area: it shrinks to fit the overlay and scrolls internally, capped at 55vh, with the same thin scrollbar styling as the transcript list.
+
+## v1.0.38 — Multilingual hallucination blocklist (Dec 2, 2026)
+
+Whisper hallucinates "thank you for watching" on silence/music in every language it knows — the old blocklist was English + two Russian phrases only, so the Japanese/Korean/Spanish variants sailed through and even got sent to the LLM. The list now covers the outro family in 12 languages (EN/JA/KO/ES/PT/FR/DE/RU/UK/IT/TR + the Russian subtitle-credit lines), and the matcher now strips leading punctuation too (¡ ¿ « »), so "¡Gracias por ver!" matches. Still exact-match after normalizing — bare "thank you" / "gracias" are real speech and stay unblocked.
+
+## v1.0.37 — LLM additional prompt + overlay title follows the mode (Dec 2, 2026)
+- New popup field in the LLM section: "Additional instructions for the LLM" — free text, appended to every LLM call after the built-in instruction, so you can tune the translation for your own target language, keep a style, or fix a habit the model has. Empty by default, saved with the rest of the settings.
+- The built-in instruction gained one guard sentence from the Dec 2 transcript analysis: always translate the line itself — never reply with only punctuation, and never describe or label the line instead of translating it (the model had answered "?" to a fragmented line and "Song" to a lyric).
+- Overlay title no longer hardcodes a language: it reads "Live Translation" with the LLM pass off and "Transcript + LLM" with it on, updated live when the toggle changes. The "(Firefox)" suffix is gone too.
+
+## v1.0.36 — Throttle tryAttach, stop tripping Firefox's slow warning (Dec 2, 2026)
+- Firefox only. `startWatching`'s MutationObserver fired `tryAttach()` on every DOM mutation; on a live page with a scrolling chat that ran a full-document media scan + a fresh `captureStream()` many times a second — Firefox flagged the extension as slowing the browser down. Attempts are now capped at 1/sec (the 1s watch interval still retries). No behavior change when media is playing normally.
+
+## v1.0.35 — Save Transcript removed from the overlay (Dec 2, 2026)
+- The overlay header Save button and the gear-panel Whisper/LLM checkboxes are gone — bare "Save" read as saving settings, and the overlay is crowded enough. Save Transcript lives in the popup only now ("Save .txt" + the same two checkboxes, full stored history up to 200 lines). No behavior change to the popup save.
+
+## v1.0.34 — Overlay Save button renamed (Dec 2, 2026)
+- The overlay header button said just "Save", which reads as saving settings. It now says "Save .txt" — same as the popup button, same small button, and the tooltip already said what it does. No behavior change.
+
+## v1.0.33 — Save Transcript in the popup (Dec 2, 2026)
+- The popup's Transcript section now has its own "Save .txt" button (next to Copy all / Clear) plus the same Whisper / LLM checkboxes as the overlay gear. Same paired timestamp format and Save As dialogue — but it saves from the stored history (up to 200 lines) instead of the overlay's last 50, so it's the full session.
+- The checkboxes share the overlay gear's storage keys, so changing one side updates the other; both off greys out both Save buttons. The background now preserves the source language name in the stored history too, so a saved file tags the original [Russian] even after the swap. History swapped before this build has no recorded source language, so those originals save as [Unknown].
+
+## v1.0.32 — Caption colors in the gear panel (Dec 2, 2026)
+- New "Caption colors" section in the overlay gear panel: per-part text color + background swatches for the timestamp, the language tag, the LLM tag, the original (Whisper) text, and the LLM text. First swatch in each row is the text color, second is the background. Picking a color updates the overlay live; a "Reset colors" button restores the defaults.
+- Defaults are the current look (mint timestamp #9be7c4, blue language tag #8ecbff, #f2f2f2 text, transparent backgrounds), so nothing changes until you touch a swatch. LLM lines now get their own classes (`tw-llm-tag` / `tw-llm-text`) so they can be colored separately from the originals.
+- Stored under the `captionStyle` key (like the snap position), so a popup save can't wipe it, and it sticks across reloads.
+
+## v1.0.31 — Save Transcript button in the overlay (Dec 2, 2026)
+- New "Save" button in the overlay header: downloads this session's transcript as a .txt file, original line first then the LLM translation under it, both with the original chunk's timestamp — `21:14:02 [Russian]` / original text, blank line, `21:14:02 [Russian (LLM)]` / translation. Lines that never swapped (target-language source, timeout, failed) save as original only.
+- The download uses `saveAs: true`, so the OS Save As dialogue appears with a suggested name like `tab-whisper-2026-12-02-2136.txt` — nothing is silently saved to Downloads, and nothing auto-saves. Local only.
+- Needs the new `downloads` permission in the manifest (the background does the download — `chrome.downloads` is not available in content scripts). The file holds the overlay's lines (last 50); the source language tag is preserved across the LLM swap so the file still says [Russian], not [English (LLM)].
+- Two checkboxes in the overlay gear panel (both on by default) choose what gets saved: "Whisper — original transcript lines" and "LLM — LLM translation lines". Both on = paired format above; only Whisper = originals only; only LLM = translations only (lines that never swapped are skipped); both off greys out the Save button and nothing saves.
+
+## v1.0.30 — Status pill is now the start/stop button (Dec 2, 2026)
+- The header status pill (green Ready / blinking red Listening / red-blue LLM / grey Idle) is now a button: click it to stop while capturing, click it to start while idle, stopped, or dropped. The action always matches what the pill shows, and the hover tooltip says which way it goes ("Click to stop capture." / "Click to start capture.").
+- It sends the same `popup-start` / `popup-stop` messages as the popup buttons, so the popup Start/Stop and Ctrl+Shift+Y keep working exactly as before. The pill keeps showing the live state — it just also controls it now.
+
+## v1.0.29 — Quick snap: overlay position menu (Dec 2, 2026)
+- The header's "↓ Bottom" button is now "Snap ▾" — a dropdown with Top / Right / Left / Bottom that parks the overlay at that screen position in one click. The old jump-to-latest-line action lives in the same menu as "↓ Jump to latest line", so nothing is lost.
+- A snap is a starting position, not a lock: grabbing the header to drag still works right after a snap (the drag handler converts the snap's centering transform back to absolute left/top, and also clears `right`), and a manual drag clears the saved snap so a rebuild never yanks the overlay back after you moved it by hand. The snap choice is remembered across reloads until you drag it.
+- Menu closes on select, on any other overlay button, on drag start, and on clicking outside the overlay.
+
+## v1.0.28 — Statistics bar in the overlay (Dec 2, 2026)
+- New toggle "Statistics" (popup + overlay gear, default off): a thin bar under the overlay header showing Whisper + LLM numbers live — last Whisper chunk round-trip, chunks sent / quiet-skipped / failed; last LLM call tok/s (from the response `timings`) and latency, lines swapped / failed / lost.
+- "Lost" = LLM work that never produced a usable line: calls killed by the 15s timeout, and calls truncated by max_tokens (`finish_reason: length`). A timeout counts as both failed and lost; a truncation counts as lost but its partial text still swaps in.
+- No slot polling in v1 — `/slots` stays a terminal watch; the bar only uses numbers already flowing through the extension.
+
+## v1.0.27 — Closing the capturing tab left the popup stuck (Dec 1, 2026)
+
+- Same storage-as-source-of-truth hardening as Chrome v1.0.26: the background rehydrates capture state (including the capturing URL, so the real-navigation check still works) from storage before acting, and `stopCapture()` clears storage first. Firefox's background is persistent so memory usually survived, but Stop can now always clear a stale flag.
 
 ## v1.0.26 — LLM target language picker (Dec 1, 2026)
 
@@ -128,7 +216,7 @@ the model field entirely; some require an exact local model name).
 
 ## v1.0.19 — Firefox auto re-attach on dead stream (Dec 1, 2026)
 
-- The Firefox capture died a few seconds in with `MediaRecorder start failed: The MediaStream is inactive` and stayed dead until a manual Stop + Start. Cause: the page replaces the `<video>` element or reloads its source (HLS level switch / error recovery), which ends the `captureStream()` tracks; the next chunk's `MediaRecorder.start()` then throws, and the old code fatalled there. Now a dead stream re-attaches automatically to the current best element (largest playing `<video>` wins, so a short-lived preview/ad element is skipped), with a 5-attempt cap before it gives up. Static checks only — test on your own setup.
+- The Firefox capture died a few seconds in with `MediaRecorder start failed: The MediaStream is inactive` and stayed dead until a manual Stop + Start. Cause: the page replaces the `<video>` element or reloads its source (HLS level switch / error recovery), which ends the `captureStream()` tracks; the next chunk's `MediaRecorder.start()` then throws, and the old code fatalled there. Now a dead stream re-attaches automatically to the current best element (largest playing `<video>` wins, so a short-lived preview/ad element is skipped), with a 5-attempt cap before it gives up. Static checks only, not live-tested.
 
 ## v1.0.18 — LLM reasoning burn fix (Nov 30, 2026)
 
@@ -146,9 +234,8 @@ the model field entirely; some require an exact local model name).
 
 - **Desktop Chrome only.** No Android, no Firefox (MV3 + tabCapture differ).
 - **Active tab only.** Switching tabs stops the audio feed for the
-  captured tab; closing it stops capture cleanly. Navigating the tab
-  no longer stops it — the tab-level stream rides through URL changes,
-  and a real navigation that ends the audio shows Dropped in the overlay.
+  captured tab; navigating the captured tab or closing it stops capture
+  cleanly (the extension stops and reports it in the popup).
 - **Latency ≈ chunk length + Whisper inference.** At 10 s chunks, expect
   roughly 12–20 s behind live speech on a local GPU box, longer on CPU.
   This is a live *translation* feed, not a real-time conversation — you
@@ -157,16 +244,25 @@ the model field entirely; some require an exact local model name).
   capturing the tab, `tabCapture` fails with a plain error in the popup
   (“tab already captured” / “no audio”). Close the other capturer,
   reload the tab, and try again.
+- **One tab at a time (this extension).** Tab Whisper captures a single
+  tab at a time — starting capture in a second tab is refused
+  ("Already capturing. Stop first."). To move to another tab, stop
+  capture in the current tab first, then start in the other one.
+  (One background state, one stats object, one shared history.)
 - **No audio = no transcript.** A muted tab, a BRB/away screen, or a
   tab with no audio track produces no chunks. Unmute the tab/video first.
 - **Whisper quality depends on your model.** Small/fast local models
   mistranslate slang, names, and music-over-speech. Larger models are
   slower. If output is garbage on a clean YouTube test, the problem is
   the model/settings, not the extension.
-- **Privacy:** audio chunks are sent to the Whisper URL you configured
-  and nowhere else. If that URL is a cloud service, that service hears
-  the audio — keep it pointed at localhost / your LAN if you want it
-  fully local.
+- **Privacy:** see [TRUE closed-loop privacy](#true-closed-loop-privacy) above — audio chunks go to the Whisper URL you configured and nowhere else.
+
+## Disclaimers
+
+- **Recording consent is your responsibility.** Tab Whisper transcribes live speech from other people — streamers, cam models, meeting participants, anyone on the captured tab. In many places, recording or transcribing someone without their consent is illegal (some jurisdictions require all parties to consent), and most platforms prohibit it in their terms. Get consent where required, follow the platform's rules, and know your local law. If you use this on someone who hasn't agreed, that's on you, not on us.
+- **Transcripts and translations are not guaranteed accurate.** Whisper mishears — music, overlapping voices, accents, mumbling, background noise — and the LLM can mistranslate idioms or invent wording that was never said. Treat every line as a best-effort guess. Don't rely on it for legal, medical, financial, or any other decision where being wrong costs something.
+- **Privacy holds only while the loop stays closed.** The closed-loop promise above applies when both server URLs point at your own local or LAN servers. A cloud Whisper service hears your audio; a cloud LLM reads your transcript. Transcript history is stored locally in your browser — anyone with access to your browser profile can read it, so clear it (popup → Clear) if that matters.
+- **As-is, no warranty.** Tab Whisper is open-source software provided as-is under the MIT license, with no warranty of any kind. Use it at your own risk.
 
 ## Troubleshooting (popup status line tells you the truth)
 
@@ -184,7 +280,7 @@ the model field entirely; some require an exact local model name).
 
 | File | Role |
 |---|---|
-| `manifest.json` | MV3 manifest: `tabCapture`, `activeTab`, `storage`, `scripting`, `offscreen` permissions; host permissions for localhost only (add your LAN host to the manifest if your server is not local). |
+| `manifest.json` | MV3 manifest: `tabCapture`, `activeTab`, `storage`, `scripting`, `offscreen` permissions; host permissions for localhost / LAN Whisper hosts. |
 | `background.js` | Service worker: state, start/stop, offscreen lifecycle, transcript history (max 200), overlay injection, tab-close/navigation cleanup. |
 | `offscreen.html` / `offscreen.js` | Offscreen document: `tabCapture.capture()` + `MediaRecorder` chunking + POST to Whisper. This is where audio is actually captured — a service worker cannot do MediaRecorder. |
 | `popup.html` / `popup.js` / `popup.css` | Popup: Start/Stop, Whisper settings (URL, key, model, language, task, chunk seconds, overlay toggle), live status, transcript history with Copy all / Clear. |

@@ -25,6 +25,7 @@
         "content.js"
       ],
       "matches": [
+        "<all_urls>"
       ],
       "run_at": "document_idle"
     }
@@ -41,10 +42,11 @@
     "activeTab",
     "tabs",
     "storage",
+    "downloads",
     "http://localhost/*",
     "http://127.0.0.1/*"
   ],
-  "version": "1.0.26",
+  "version": "1.0.44",
   "commands": {
     "toggle-capture": {
       "suggested_key": {

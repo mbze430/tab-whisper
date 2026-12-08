@@ -20,7 +20,10 @@ const DEFAULT_SETTINGS = {
   llmUrl: 'http://localhost:8080/v1/completions',
   llmModel: '',
   llmContextLines: 8,
-  llmTargetLang: 'English'
+  llmTargetLang: 'English',
+  llmExtraPrompt: '',
+  // Statistics bar (v1.0.27): overlay Whisper + LLM numbers, off by default.
+  showStats: false
 };
 
 const $ = (id) => document.getElementById(id);
@@ -40,7 +43,9 @@ function readForm() {
     llmUrl: $('llmUrl').value.trim() || DEFAULT_SETTINGS.llmUrl,
     llmModel: $('llmModel').value.trim() || DEFAULT_SETTINGS.llmModel,
     llmContextLines: Math.max(1, Math.min(20, Number($('llmContextLines').value) || 8)),
-    llmTargetLang: $('llmTargetLang').value.trim() || 'English'
+    llmTargetLang: $('llmTargetLang').value.trim() || 'English',
+    llmExtraPrompt: ($('llmExtraPrompt').value || '').trim(),
+    showStats: $('showStats').checked
   };
 }
 
@@ -59,6 +64,8 @@ function fillForm(s) {
   $('llmModel').value = s.llmModel || DEFAULT_SETTINGS.llmModel;
   $('llmContextLines').value = (s.llmContextLines === undefined || s.llmContextLines === null) ? 8 : s.llmContextLines;
   $('llmTargetLang').value = s.llmTargetLang || 'English';
+  $('llmExtraPrompt').value = s.llmExtraPrompt || '';
+  $('showStats').checked = s.showStats === true;
 }
 
 async function saveSettings(silent) {
@@ -87,9 +94,12 @@ function renderHistory(history) {
 }
 
 async function refresh() {
-  const stored = await chrome.storage.local.get(['settings', 'transcript', 'state']);
+  const stored = await chrome.storage.local.get(['settings', 'transcript', 'state', 'saveWhisper', 'saveLlm']);
   fillForm({ ...DEFAULT_SETTINGS, ...(stored.settings || {}) });
   renderHistory(stored.transcript || []);
+  $('saveWhisper').checked = stored.saveWhisper !== false;
+  $('saveLlm').checked = stored.saveLlm !== false;
+  updateSaveTranscriptBtn();
   const state = stored.state || {};
   const capturing = !!state.capturing;
   $('startBtn').disabled = capturing;
@@ -149,11 +159,68 @@ $('copyBtn').addEventListener('click', async () => {
   setTimeout(() => { $('copyBtn').textContent = 'Copy all'; }, 2000);
 });
 
+// Save Transcript in the popup (v1.0.32): same paired timestamp format
+// and Whisper/LLM checkboxes as the overlay Save, but from the stored
+// history (up to 200 lines) instead of the overlay's last 50. The
+// checkboxes share the overlay gear's storage keys, so both stay in sync.
+function updateSaveTranscriptBtn() {
+  $('saveTranscriptBtn').disabled = !($('saveWhisper').checked || $('saveLlm').checked);
+}
+
+$('saveWhisper').addEventListener('change', async () => {
+  await chrome.storage.local.set({ saveWhisper: $('saveWhisper').checked });
+  updateSaveTranscriptBtn();
+});
+
+$('saveLlm').addEventListener('change', async () => {
+  await chrome.storage.local.set({ saveLlm: $('saveLlm').checked });
+  updateSaveTranscriptBtn();
+});
+
+$('saveTranscriptBtn').addEventListener('click', async () => {
+  const btn = $('saveTranscriptBtn');
+  const stored = await chrome.storage.local.get('transcript');
+  const history = stored.transcript || [];
+  const saveWhisperOn = $('saveWhisper').checked;
+  const saveLlmOn = $('saveLlm').checked;
+  const pad = (n) => String(n).padStart(2, '0');
+  const fmtTime = (iso) => { const d = new Date(iso); return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()); };
+  const blocks = [];
+  for (const l of history) {
+    const srcLang = l.originalLanguageName || (l.llm ? 'Unknown' : l.languageName) || 'Unknown';
+    const original = (l.llm && l.originalText) ? l.originalText : l.text;
+    const hasLlm = !!(l.llm && l.originalText);
+    if (saveWhisperOn) blocks.push(fmtTime(l.at) + ' [' + srcLang + ']\n' + original);
+    if (saveLlmOn && hasLlm) blocks.push(fmtTime(l.at) + ' [' + srcLang + ' (LLM)]\n' + l.text);
+  }
+  if (!blocks.length) { btn.textContent = 'Nothing to save'; setTimeout(() => { btn.textContent = 'Save .txt'; }, 2000); return; }
+  const text = blocks.join('\n\n') + '\n';
+  const now = new Date();
+  const filename = 'tab-whisper-' + now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate()) + '-' + pad(now.getHours()) + pad(now.getMinutes()) + '.txt';
+  // Save Transcript (v1.0.41): download straight from the popup, not via the
+  // background. The Save As dialogue only appears for a call made with a
+  // user gesture — the popup click has one, the background service worker
+  // does not, so the background route silently saved to Downloads (and the
+  // handler could die before replying, showing "Save failed"). A data: URL
+  // carries the text, so the download survives the popup closing.
+  const dataUrl = 'data:text/plain;charset=utf-8,' + encodeURIComponent(text);
+  try {
+    await chrome.downloads.download({ url: dataUrl, filename, saveAs: true });
+    btn.textContent = 'Saved';
+  } catch (e) {
+    console.error('[TabWhisper] download failed:', e);
+    btn.textContent = 'Save failed';
+  }
+  setTimeout(() => { btn.textContent = 'Save .txt'; }, 2000);
+});
+
 // Live updates while the popup is open.
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
   if (changes.transcript) renderHistory(changes.transcript.newValue || []);
   if (changes.state) refresh();
+  if (changes.saveWhisper) { $('saveWhisper').checked = changes.saveWhisper.newValue !== false; updateSaveTranscriptBtn(); }
+  if (changes.saveLlm) { $('saveLlm').checked = changes.saveLlm.newValue !== false; updateSaveTranscriptBtn(); }
 });
 
 refresh();

@@ -18,6 +18,10 @@ let translateFallbackTried = false;
 let settings = null;
 let stopped = false;
 let chunkIndex = 0;
+// v1.0.38: capture epoch — fresh on every Start, stamps every line
+// (line.id = captureId + ':' + chunk) so swaps can't collide across
+// captures when chunkIndex resets to 0.
+let captureId = '';
 let inFlight = 0;
 let lastDetectedLanguage = '';
 // LLM idiom pass (v1.0.17, direct to the user's own LLM — no proxy,
@@ -45,6 +49,20 @@ function pushCaptureState() {
   if (computed === lastPushedState) return;
   lastPushedState = computed;
   chrome.runtime.sendMessage({ type: 'offscreen-state', state: computed }).catch(() => {});
+}
+
+// Statistics bar (v1.0.27): Whisper + LLM numbers for the overlay.
+// Reset per capture in start(). 'lost' = LLM work that never produced
+// a usable line: calls killed by the 15s timeout (AbortError), and
+// calls truncated by max_tokens (finish_reason 'length'). A timeout
+// counts as both failed AND lost; a truncation counts as lost but the
+// partial text still swaps in, so it also counts as swapped.
+let stats = freshStats();
+function freshStats() {
+  return { whisperMs: null, whisperSent: 0, whisperSkipped: 0, whisperFailed: 0, llmTps: null, llmMs: null, llmSwapped: 0, llmFailed: 0, llmLost: 0 };
+}
+function pushStats() {
+  chrome.runtime.sendMessage({ type: 'offscreen-stats', stats: { ...stats } }).catch(() => {});
 }
 // Detected-language names (v1.0.12 / v1.0.11): Whisper returns a 2-letter
 // code in verbose_json; map the common ones to a readable name.
@@ -79,16 +97,37 @@ function llmTargetCode() {
   return '';
 }
 
-// Hallucination blocklist (Firefox parity, Nov 25): phrases Whisper
-// invents on music/silence. Exact-match only (case-insensitive,
-// punctuation-insensitive).
+// Hallucination blocklist (Firefox parity, Nov 25; expanded Dec 2): phrases
+// Whisper invents on music/silence. Exact-match only, after normalizing
+// (lowercase, strip leading/trailing punctuation incl. ¡ ¿, collapse spaces).
+// The "thank you for watching" family comes in every language Whisper knows —
+// silence hallucinations aren't English-only. Bare "thank you" / "gracias"
+// are NOT blocked: real speech says those too.
 const HALLUCINATIONS = [
-  'thanks for watching', 'thank you for watching', 'thanks for watching!',
-  'thank you for watching!', 'продолжение следует', 'продолжение следует...',
-  'субтитры сделал dimatorzok', 'субтитры сделал dimatorzok'
+  'thank you for watching', 'thanks for watching',
+  'thank you for watching until the end', 'thanks for watching until the end',
+  'ご視聴ありがとうございました', 'ご視聴ありがとうございます',
+  '시청해주셔서 감사합니다', '시청해 주셔서 감사합니다',
+  'gracias por ver', 'gracias por ver el video', 'gracias por mirar',
+  'suscríbete', 'suscríbete al canal', 'suscribete', 'suscribete al canal',
+  'obrigado por assistir', 'obrigada por assistir', 'inscreva-se no canal',
+  "merci d'avoir regardé", 'merci de regarder',
+  'danke fürs zuschauen', 'danke fürs zusehen',
+  'спасибо за просмотр', 'спасибо что смотрели', 'спасибо за внимание',
+  'дякую за перегляд', 'дякую за увагу',
+  'grazie per la visione', 'grazie per aver guardato',
+  'izlediğiniz için teşekkürler', 'izlediğiniz için teşekkür ederim',
+  'продолжение следует', 'субтитры сделал dimatorzok'
 ];
 function isHallucination(text) {
-  const n = text.toLowerCase().replace(/[…\.\!\?]+$/g, '').trim();
+  const n = text.toLowerCase().trim()
+    .replace(/[’‘]/g, "'").replace(/[“”]/g, '"')
+    .replace(/^[¡¿"'«»(\[\s]+/, '')
+    .replace(/[….\!\?\)\]»"'’\s]+$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  // Silence came back as bare punctuation (".", "…", "?") — nothing to show.
+  if (!n) return true;
   return HALLUCINATIONS.includes(n);
 }
 
@@ -126,6 +165,26 @@ function stopGate() {
   gateTimer = null;
   try { if (analyser) analyser.disconnect(); } catch (e) {}
   analyser = null;
+}
+
+// Stream watchdog (v1.0.26): the only dead-stream check used to live
+// inside recordCycle(), which only runs on MediaRecorder events — if
+// the recorder stalls after the tab's tracks end, nothing ever
+// fatals and the capture spins silently. This timer checks the
+// stream directly every 5s, independent of recorder events.
+let streamWatchdog = null;
+function startStreamWatchdog() {
+  try { if (streamWatchdog) clearInterval(streamWatchdog); } catch (e) {}
+  streamWatchdog = setInterval(() => {
+    if (stopped) return;
+    if (!stream || !stream.active || !stream.getAudioTracks().some((t) => t.readyState === 'live')) {
+      fatal('Tab audio stream ended — the tab stopped sending audio. Stop and Start again.');
+    }
+  }, 5000);
+}
+function stopStreamWatchdog() {
+  try { if (streamWatchdog) clearInterval(streamWatchdog); } catch (e) {}
+  streamWatchdog = null;
 }
 
 function status(text) {
@@ -180,8 +239,8 @@ function llmModelsUrl(configuredUrl) {
 }
 
 // Resolve the model id the server actually reports (GET /v1/models),
-// once per capture. llama.cpp with no --alias reports the full file
-// path — the model id as your server reports it (GET /v1/models).
+// once per capture. Some servers report the full file path as the
+// model id — the model id as your server reports it (GET /v1/models).
 // Falls back to the popup's llmModel field when /v1/models fails.
 async function resolveLlmModel() {
   if (llmModelResolved) return llmModelResolved;
@@ -206,45 +265,113 @@ async function resolveLlmModel() {
 // Translate one original-language line to the user's target language
 // (default idiomatic English).
 // v1.0.22: plain /v1/completions, NOT /v1/chat/completions. The chat
-// endpoint wraps the prompt in the model's think template, and reasoning
-// models burn the whole 15s timeout on every call — enable_thinking:
+// endpoint wraps the prompt in the model's think template, and the model
+// reasons for the whole 15s timeout on every call — enable_thinking:
 // false (top-level AND chat_template_kwargs) are both ignored, proven
 // Dec 1, 2026 (reasoning_content "Г" in the second chunk either way).
 // Completions has no chat template, so the model just outputs the
 // translation (verified Dec 1: first token " Lord"). max_tokens 256 is
 // plenty with no reasoning to burn; stop at newline keeps it to one line.
 // Clean translation prompt only — NOT Anna's persona prompt.
+// LLM prompt (v1.0.35): the base instruction plus the user's own
+// "additional prompt" from the popup, if any. The guard sentence is for
+// the two failure modes seen Dec 2, 2026 — the model answering "?" to a
+// fragmented line, and answering "Song" instead of translating a lyric.
+function llmInstruction(langName, lang, target) {
+  let instruction = 'Translate this ' + langName + ' (' + lang + ') to natural, idiomatic ' + target + '. Preserve idioms and slang as meaning, not word for word. If an idiom has no ' + target + ' equivalent, give its meaning in plain ' + target + '. Return only the translation. Always translate the line itself — never reply with only punctuation, and never describe or label the line instead of translating it. Translate only the line to translate — do not repeat or re-translate an earlier line from the context.';
+  const extra = (settings.llmExtraPrompt || '').trim();
+  if (extra) instruction += '\n' + extra;
+  return instruction;
+}
+
+
+// v1.0.38/40: client-side enforcement of the v1.0.35/37 guard sentence.
+// The model still returns degenerate output ("?" 15:06:01, "(blank)"
+// 15:06:10, "__________" 14:58:27, Dec 2 transcript) — reject it and
+// retry once instead of swapping it in. Legitimate short translations
+// ("Yes.", "Hi!", "No.") contain letters and pass.
+// v1.0.40/42: the model also annotates instead of translating — fluent
+// meta-commentary ("(or: ...) — the phrase is a sign-off, literally ...",
+// Dec 3, Igor sign-off translated twice 60s apart). The junk checks above
+// can't catch fluent text, so reject the markers: parenthetical
+// alternatives, dash-led explanations, "literally" + a quote, and
+// single-word labels ("Song" for a song title, Dec 2).
+// v1.0.42/44: slash-separated alternative lists ("A / B / C", Dec 3
+// 17:55:55 — three translations of one line joined by " / "). Reject when
+// " / " splits into 2+ segments of 3+ words each; token pairs ("and/or",
+// "AC/DC", "10 / 20") and short ranges ("5 / 6 pm") have a segment under
+// 3 words, so they pass. Two-word alternatives ("the cat / the dog") also
+// pass — the observed failure is full-sentence lists, and that is the
+// trade-off.
+function isDegenerateLlmOutput(text) {
+  const t = (text || '').trim();
+  if (!t) return true;
+  if (t.toLowerCase() === '(blank)') return true;
+  if (/^_+$/.test(t)) return true;
+  if (/^[\p{P}\p{S}]+$/u.test(t)) return true; // punctuation/symbols only: "?", "...", "__________"
+  if (/^\(?\s*(song|lyrics|subtitle|subtitles|title|chorus)[\p{P}\s]*$/iu.test(t)) return true; // single-word label, not a translation
+  if (/\((or|also|alternatively|alt)\s*:/i.test(t)) return true; // "(or: ...)" alternative
+  if (/[-\u2013\u2014]\s*(the phrase is|this phrase|meaning|i\.e\.|this (is|means)|in other words|a sign-off|an idiom)/i.test(t)) return true; // "— the phrase is ..."
+  if (/\bliterally\s*[\u201c"']/i.test(t)) return true; // 'literally "..."'
+  if (/\bthe phrase is\b/i.test(t)) return true;
+  const slashParts = t.split(' / ');
+  if (slashParts.length >= 2 && slashParts.every((p) => p.trim().split(/\s+/).length >= 3)) return true; // "A / B / C" alternatives
+  return false;
+}
+
 async function callLlm(originalText, lang, contextLines) {
   const url = llmUrlFor(settings.llmUrl);
   const model = await resolveLlmModel();
   const langName = languageName(lang);
   const target = llmTargetName();
   const context = (contextLines || []).map((l) => l.text).join('\n');
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15000);
-  try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model,
-        prompt: 'Translate this ' + langName + ' (' + lang + ') to natural, idiomatic ' + target + '. Preserve idioms and slang as meaning, not word for word. If an idiom has no ' + target + ' equivalent, give its meaning in plain ' + target + '. Return only the translation.' + (context ? '\n\nPrevious lines for context:\n' + context + '\n\nLine to translate:\n' : '\n\n') + originalText + '\n\n' + target + ':',
-        temperature: 0.2,
-        top_p: 0.9,
-        max_tokens: 256,
-        stop: ['\n']
-      }),
-      signal: controller.signal
-    });
-    if (!res.ok) throw new Error('LLM HTTP ' + res.status);
-    const data = await res.json().catch(() => ({}));
-    const out = data && data.choices && data.choices[0] && data.choices[0].text;
-    const text = (out || '').trim();
-    if (!text) throw new Error('LLM returned empty content');
-    return text;
-  } finally {
-    clearTimeout(timer);
+  // v1.0.38/40: one attempt = one 15s budget. Degenerate output
+  // (empty / punctuation-only / underscores / "(blank)") is
+  // retried ONCE with the same prompt; fetch errors and aborts
+  // throw straight through — the caller's failed/lost accounting
+  // (AbortError = lost) applies to them, unchanged.
+  async function callOnce() {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const llmT0 = Date.now();
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model,
+          prompt: llmInstruction(langName, lang, target) + (context ? '\n\nPrevious lines for context:\n' + context + '\n\nLine to translate:\n' : '\n\n') + originalText + '\n\n' + target + ':',
+          temperature: 0.2,
+          top_p: 0.9,
+          max_tokens: 256,
+          stop: ['\n']
+        }),
+        signal: controller.signal
+      });
+      if (!res.ok) throw new Error('LLM HTTP ' + res.status);
+      const data = await res.json().catch(() => ({}));
+      const out = data && data.choices && data.choices[0] && data.choices[0].text;
+      return { text: (out || '').trim(), data, ms: Date.now() - llmT0 };
+    } finally {
+      clearTimeout(timer);
+    }
   }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await callOnce();
+    if (!isDegenerateLlmOutput(result.text)) {
+      // Stats (v1.0.27): last-call latency + tokens/sec from
+      // the response timings, and a length truncation counts as lost
+      // (tail never made). Only the accepted attempt counts — a
+      // discarded junk attempt is neither swapped nor lost.
+      stats.llmMs = result.ms;
+      if (result.data && result.data.timings && typeof result.data.timings.predicted_per_second === 'number') stats.llmTps = result.data.timings.predicted_per_second;
+      if (result.data && result.data.choices && result.data.choices[0] && result.data.choices[0].finish_reason === 'length') stats.llmLost++;
+      pushStats();
+      return result.text;
+    }
+    console.log('[TabWhisper] LLM degenerate output, retrying once:', JSON.stringify(result.text));
+  }
+  throw new Error('LLM returned degenerate output after 1 retry');
 }
 
 async function postChunk(blob, index) {
@@ -278,9 +405,11 @@ async function postChunk(blob, index) {
   const headers = {};
   if (settings.apiKey) headers['Authorization'] = 'Bearer ' + settings.apiKey;
 
+  const whisperT0 = Date.now();
   try {
     const res = await fetch(url, { method: 'POST', headers, body: form });
     if (!res.ok) {
+      stats.whisperFailed++; pushStats();
       const body = await res.text().catch(() => '');
       const msg = 'Whisper HTTP ' + res.status + ' on ' + url + (body ? ' — ' + body.slice(0, 300) : '') +
         '. Check the Whisper URL in the popup (OpenWebUI uses /api/v1/audio/transcriptions, plain whisper.cpp / faster-whisper servers use /v1/audio/transcriptions).';
@@ -304,6 +433,9 @@ async function postChunk(blob, index) {
       return;
     }
     const data = await res.json().catch(() => ({}));
+    stats.whisperMs = Date.now() - whisperT0;
+    stats.whisperSent++;
+    pushStats();
     const text = (data.text || '').trim();
     const lang = (data.language || '').toLowerCase();
     // Per-chunk language (v1.0.18 fix): the v1.0.17 lock latched onto
@@ -330,6 +462,8 @@ async function postChunk(blob, index) {
     if (text && text.toLowerCase() !== '[silence]') {
       const line = {
         at: new Date().toISOString(),
+        id: captureId + ':' + index,
+        capture: captureId,
         chunk: index,
         text,
         language: lineLang || undefined,
@@ -352,6 +486,8 @@ async function postChunk(blob, index) {
         pushCaptureState();
         callLlm(text, lineLang, contextForCall).then((llmText) => {
           if (stopped) return;
+          stats.llmSwapped++;
+          pushStats();
           chrome.runtime.sendMessage({
             type: 'offscreen-transcript-update',
             line: { ...line, text: llmText, language: llmTargetCode() || undefined, languageName: llmTargetName() + ' (LLM)', llm: true, originalText: text }
@@ -359,6 +495,11 @@ async function postChunk(blob, index) {
         }).catch((e) => {
           // Never block the live feed on the LLM. One status line per
           // capture session, then stay silent — the original line stays.
+          stats.llmFailed++;
+          // A 15s-timeout abort loses everything the server generated
+          // so far (non-streaming returns nothing) — that counts as lost.
+          if (e && e.name === 'AbortError') stats.llmLost++;
+          pushStats();
           if (!llmErrorShown) {
             llmErrorShown = true;
             status('LLM at ' + llmUrlFor(settings.llmUrl) + ' failed (' + e.message + ') — staying on the original text. Check the LLM URL / model in the popup.');
@@ -370,6 +511,7 @@ async function postChunk(blob, index) {
   } catch (e) {
     // Network error = Whisper server not reachable. This is the most
     // common first-run failure (server not started / wrong port).
+    stats.whisperFailed++; pushStats();
     status('Whisper unreachable at ' + url + ': ' + e.message +
       '. Is your local Whisper / OpenWebUI server running?');
   } finally {
@@ -380,6 +522,7 @@ async function postChunk(blob, index) {
 function stopInternal() {
   stopped = true;
   stopGate();
+  stopStreamWatchdog();
   try { if (chunkTimer) clearTimeout(chunkTimer); } catch (e) {}
   chunkTimer = null;
   try { if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop(); } catch (e) {}
@@ -398,10 +541,12 @@ async function start(tabId, newSettings, streamId) {
   settings = newSettings;
   stopped = false;
   chunkIndex = 0;
+  captureId = 'c' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
   // LLM pass state (v1.0.17): fresh per capture.
   llmContext = [];
   llmModelResolved = null;
   llmErrorShown = false;
+  stats = freshStats(); pushStats();
 
   const chunkMs = Math.max(3, Math.min(60, Number(settings.chunkSeconds) || 10)) * 1000;
 
@@ -502,6 +647,7 @@ async function start(tabId, newSettings, streamId) {
           // v1.0.16: suppressible via showSkipped setting (overlay gear /
           // popup checkbox). Chunks are still skipped — only the » line is hidden.
           if (settings.showSkipped !== false) status('Skipped quiet chunk (peak ' + (chunkPeakDb === -Infinity ? '-inf' : chunkPeakDb.toFixed(1)) + ' dB < ' + minDb + ' dB) — not sent to Whisper.');
+          stats.whisperSkipped++; pushStats();
           audioState = 'ready'; pushCaptureState();
           recordCycle();
           return;
@@ -526,6 +672,7 @@ async function start(tabId, newSettings, streamId) {
     }
   }
   recordCycle();
+  startStreamWatchdog();
   audioState = 'ready';
   lastPushedState = '';
   pushCaptureState();

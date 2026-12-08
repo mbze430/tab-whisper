@@ -24,19 +24,25 @@ const DEFAULT_SETTINGS = {
   // sent to the user's own LLM for an idiomatic translation. llmUrl /
   // llmModel are user-editable in the popup, exactly like the Whisper
   // URL — defaults below are localhost placeholders. Fill in your own
-  // server; the model id is auto-discovered from GET /v1/models when
-  // the server answers, and this field is the fallback.
   llmEnabled: false,
   llmUrl: 'http://localhost:8080/v1/completions',
   llmModel: '',
   llmContextLines: 8,
   // LLM target language (v1.0.25): any language name the user types in
   // the popup — "Russian", "Spanish", "Romanian"... default English.
-  llmTargetLang: 'English'
+  llmTargetLang: 'English',
+  // LLM "additional prompt" (v1.0.35): free-text instructions the
+  // user adds in the popup, appended to every LLM call after the built-in
+  // instruction — tune the translation for their own target language,
+  // keep a style, or fix a model habit. Empty by default.
+  llmExtraPrompt: '',
+  // Statistics bar (v1.0.27): overlay Whisper + LLM numbers, off by default.
+  showStats: false
 };
 
 let capturing = false;
 let capturingTabId = null;
+let lastStats = null;
 
 async function getSettings() {
   const stored = await chrome.storage.local.get('settings');
@@ -45,6 +51,26 @@ async function getSettings() {
 
 async function setState(patch) {
   await chrome.storage.local.set({ state: { capturing, tabId: capturingTabId, ...(patch || {}) } });
+}
+
+// v1.0.26: MV3 service workers are terminated when idle and restart
+// with module state wiped — but chrome.storage.local.state.capturing
+// (what the popup reads) still says true. So after the capturing tab
+// was closed, onRemoved compared against a wiped capturingTabId
+// (null) and never matched, and stopCapture() early-returned on the
+// wiped flag without ever clearing storage — the popup stayed stuck
+// (Start greyed, Stop lit) and even pressing Stop couldn't recover
+// it. Storage is the source of truth: rehydrate memory from it
+// before acting.
+async function loadState() {
+  try {
+    const stored = await chrome.storage.local.get('state');
+    const s = stored.state || {};
+    if (s.capturing) {
+      capturing = true;
+      capturingTabId = (s.tabId === undefined || s.tabId === null) ? null : s.tabId;
+    }
+  } catch (e) { /* storage unreadable — memory stands */ }
 }
 
 // Capture-state dot (v1.0.23): push the overlay's header state —
@@ -136,15 +162,19 @@ async function startCapture(tabId) {
 }
 
 async function stopCapture() {
+  await loadState();
   if (!capturing) return { ok: true };
   const tabId = capturingTabId;
+  // Clear state FIRST (storage + memory) — the offscreen close below
+  // is slow, and the service worker can be terminated mid-cleanup;
+  // the popup must never be left showing a dead capture as live.
+  capturing = false;
+  capturingTabId = null;
+  await setState({ stoppedAt: Date.now(), error: '' });
   try {
     await chrome.runtime.sendMessage({ type: 'offscreen-stop' });
   } catch (e) { /* offscreen may already be gone */ }
   await closeOffscreen();
-  capturing = false;
-  capturingTabId = null;
-  await setState({ stoppedAt: Date.now(), error: '' });
   await sendCaptureState(tabId, 'stopped');
   return { ok: true };
 }
@@ -161,15 +191,41 @@ async function appendTranscript(line) {
   }
 }
 
+
+// v1.0.38/40: match a swap to its line by capture id, not chunk alone.
+// chunk resets to 0 on every Start while history persists across
+// captures, so chunk-only matching landed a swap on an earlier
+// capture's same-index line (Dec 2 transcript: [Japanese] "Секунду"
+// -> "__________" — a Russian line wearing a Japanese tag inherited
+// from an earlier capture). Lines stamped with an id/capture match
+// exactly; legacy lines with neither fall back to chunk-only so
+// pre-fix history still swaps instead of breaking.
+function findLineIndex(list, line) {
+  if (line && line.id) return list.findIndex((l) => l.id === line.id);
+  if (line && line.capture) return list.findIndex((l) => l.capture === line.capture && l.chunk === line.chunk);
+  return list.findIndex((l) => l.chunk === line.chunk);
+}
+function sameLine(a, b) {
+  if (!a || !b) return false;
+  if (a.id && b.id) return a.id === b.id;
+  if (a.capture && b.capture) return a.capture === b.capture && a.chunk === b.chunk;
+  return a.chunk === b.chunk;
+}
+
 // LLM pass (v1.0.17): replace one stored/overlay line in place with its
-// idiomatic English version. Matched by chunk index — the overlay and
-// the popup history both keep the same chunk, so one update fixes both.
+// idiomatic English version. Matched by capture id (v1.0.38) — the
+// overlay and the popup history both keep the same line id, so one
+// update fixes both.
 async function updateTranscript(line) {
   const stored = await chrome.storage.local.get('transcript');
   const history = stored.transcript || [];
-  const i = history.findIndex((l) => l.chunk === line.chunk);
+  const i = findLineIndex(history, line);
   if (i >= 0) {
-    history[i] = { ...history[i], ...line };
+    const prev = history[i];
+    // Save Transcript in the popup (v1.0.32): keep the source
+    // language name — the update overwrites languageName with the target,
+    // and the saved file tags the original with its source language.
+    history[i] = { ...prev, ...line, originalLanguageName: prev.originalLanguageName || prev.languageName };
     await chrome.storage.local.set({ transcript: history });
   }
   if (capturingTabId !== null) {
@@ -179,6 +235,7 @@ async function updateTranscript(line) {
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
+    await loadState();
     if (msg.type === 'popup-start') {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
       if (!tab || tab.id === undefined) return sendResponse({ ok: false, error: 'No active tab found.' });
@@ -239,6 +296,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       return sendResponse({ ok: true });
     }
+    if (msg.type === 'offscreen-stats') {
+      // Statistics bar (v1.0.27): latest Whisper + LLM numbers, kept
+      // here so the overlay can ask for them when the bar is toggled
+      // on mid-capture, and relayed live to the overlay.
+      lastStats = msg.stats || null;
+      if (capturingTabId !== null) {
+        chrome.tabs.sendMessage(capturingTabId, { type: 'stats', stats: msg.stats }).catch(() => {});
+      }
+      return sendResponse({ ok: true });
+    }
+    if (msg.type === 'stats-request') {
+      return sendResponse({ ok: true, stats: lastStats });
+    }
     return sendResponse({ ok: false, error: 'Unknown message: ' + msg.type });
   })();
   return true; // async sendResponse
@@ -248,6 +318,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 // capture on the active tab. Change it at chrome://extensions/shortcuts.
 chrome.commands.onCommand.addListener(async (command) => {
   if (command !== 'toggle-capture') return;
+  await loadState();
   if (capturing) { await stopCapture(); return; }
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab || tab.id === undefined) return;
@@ -261,8 +332,14 @@ chrome.commands.onCommand.addListener(async (command) => {
 // landed; second Start (page settled) stayed solid. A real navigation
 // needs no stop here: the tabCapture stream ends, the offscreen
 // liveness check fatals, and the dot goes solid red Dropped.
+// v1.0.26: loadState() first — the service worker restarts with
+// capturingTabId wiped (null), so the old bare comparison never
+// matched and the popup stayed stuck after the tab was closed.
 chrome.tabs.onRemoved.addListener((tabId) => {
-  if (tabId === capturingTabId) stopCapture();
+  (async () => {
+    await loadState();
+    if (tabId === capturingTabId) await stopCapture();
+  })();
 });
 
 // Reset stale "capturing" state on extension reload / browser restart.

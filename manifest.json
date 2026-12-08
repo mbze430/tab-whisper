@@ -38,9 +38,10 @@
     "activeTab",
     "storage",
     "scripting",
-    "offscreen"
+    "offscreen",
+    "downloads"
   ],
-  "version": "1.0.25",
+  "version": "1.0.42",
   "web_accessible_resources": [
     {
       "matches": [

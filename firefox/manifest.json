@@ -46,7 +46,7 @@
     "http://localhost/*",
     "http://127.0.0.1/*"
   ],
-  "version": "1.0.44",
+  "version": "1.0.45",
   "commands": {
     "toggle-capture": {
       "suggested_key": {

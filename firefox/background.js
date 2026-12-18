@@ -34,8 +34,9 @@ const DEFAULT_SETTINGS = {
   whisperUrl: 'http://localhost:8080/v1/audio/transcriptions', // Default is localhost; point it at your own server.
   apiKey: '',
   model: 'whisper-1',
-  language: 'ru',
-  task: 'translate', // 'translate' = Russian speech -> English text; 'transcribe' = Russian text
+  language: '', // SOURCE language: ''/auto = auto-detect per chunk; a code (ru) FORCES that source
+  languageSemantics: 2, // 2 = source/target split (Dec 17, 2026); see getSettings migration
+  task: 'translate', // 'translate' = speech -> Translate-to target; 'transcribe' = speech -> same-language text
   chunkSeconds: 10,
   overlayEnabled: true,
   minDb: -40,
@@ -75,7 +76,19 @@ function samePage(a, b) {
 
 async function getSettings() {
   const stored = await storageGet('settings');
-  return { ...DEFAULT_SETTINGS, ...(stored.settings || {}) };
+  const saved = stored.settings || {};
+  const settings = { ...DEFAULT_SETTINGS, ...saved };
+  // Language-semantics migration (Dec 17, 2026): the old Language field
+  // defaulted to 'ru' and doubled as a forced source, so stored values
+  // are polluted (default ru, or a target like zh typed into it). Clear
+  // it once to auto-detect; a source code set after this build is
+  // deliberate and persists.
+  if (saved.languageSemantics !== 2) {
+    settings.language = '';
+    settings.languageSemantics = 2;
+    await storageSet({ settings });
+  }
+  return settings;
 }
 
 async function setState(patch) {

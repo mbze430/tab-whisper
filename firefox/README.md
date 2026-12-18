@@ -25,9 +25,13 @@ Tab Whisper is a closed loop: tab audio goes to **your** Whisper server, the tra
    (WebM/Opus, default 10-second chunks — configurable 3–60 s).
 3. Each chunk is POSTed as multipart/form-data to your configured
    Whisper endpoint, OpenAI-compatible:
-   - Task **Translate** → `…/v1/audio/translations` (Russian speech → English text)
-   - Task **Transcribe** → `…/v1/audio/transcriptions` + `language=ru`
-     (Russian speech → Russian text)
+   - Task **Transcribe** → `…/v1/audio/transcriptions`, source
+     auto-detected per chunk (speech → same-language text, no translation).
+     The optional Source language code forces a source; blank/auto detects.
+   - Task **Translate** → speech → the **Translate to** target language.
+     English target with the LLM pass off uses `…/v1/audio/translations`
+     (that endpoint outputs English only); a non-English target — or the
+     LLM pass on — transcribes native first, then the LLM translates.
 4. The returned text appears live in:
    - a bottom overlay on the page (toggleable / dismissible), and
    - the popup's Transcript history (kept in `chrome.storage.local`, max 200 lines, Copy all / Clear).
@@ -53,8 +57,9 @@ Fill in yours:
 | Endpoint URL | Your OpenAI-compatible transcriptions URL. Default: `http://localhost:8080/v1/audio/transcriptions` |
 | API key | Blank for a local, no-auth server. If your server requires auth, paste the key (OpenWebUI: your OpenWebUI API key). |
 | Model | The model name your server expects, e.g. `whisper-1`, or your local model name. |
-| Language | `ru` (source language, used for Transcribe; Translate ignores it and outputs English). |
-| Task | **Translate** (default, Russian → English) or **Transcribe**. |
+| Source language | Blank/`auto` (default, detect per chunk) or a code like `ru` to force that source. Never the output language. |
+| Task | **Transcribe** (native, no translation) or **Translate** (to the Translate-to target). |
+| Translate to | Target/output language, code or name (`en`, `de`, `ru`, `zh`, `yue`, English, Chinese...). |
 | Chunk (seconds) | 10 by default. Shorter = lower latency, more Whisper calls, worse context. Longer = better sentences, more lag. |
 | Overlay | Show/hide the on-page live transcript. |
 
@@ -105,6 +110,12 @@ the model field entirely; some require an exact local model name).
    (skipped automatically if < 1 KB) and imperfect sentences.
 3. **Then the real room.** Same steps. Keep the captured tab active:
    tabCapture only works on the active tab in its window.
+
+## v1.0.45 — Source/target language semantics fixed (Dec 17, 2026)
+
+- Bug: the old Language field (default `ru`) was sent to Whisper as the forced source in Transcribe mode, so English speech came out Russian — and typing a target like `zh` there forced Chinese transcription. Source and target are now separate fields with separate names: **Source language** (blank/auto = detect per chunk; a code deliberately forces that source) vs **Translate to** (output, code or name: `en`/`de`/`ru`/`zh`/`yue`...). The target is never sent as Whisper's `language` parameter.
+- Modes: Transcribe + LLM off = native only. Translate + English + LLM off = Whisper `/translations` (English-only endpoint, literal). LLM pass on (either Task) or Translate + non-English target = native transcribe, then LLM → target; a non-English target forces the LLM pass even with the checkbox unchecked, instead of silently returning English.
+- One-time migration clears the polluted stored source (old `ru` default / target typed into it) back to auto; a source code set after this build persists. Target codes resolve to names for the prompt/tag (`zh` → Chinese) and the already-in-target skip gate. Capture-start status line now prints the effective mode.
 
 ## v1.0.44 — Validator rejects slash-separated alternative lists (Dec 3, 2026)
 

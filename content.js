@@ -53,7 +53,7 @@
     if (changes.settings) {
       statsOn = (changes.settings.newValue || {}).showStats === true;
       renderStats();
-      updateOverlayTitle((changes.settings.newValue || {}).llmEnabled === true);
+      updateOverlayTitle(llmTitleOn(changes.settings.newValue || {}));
     }
     if (changes.captionStyle) {
       captionStyle = { ...DEFAULT_CAPTION_STYLE, ...(changes.captionStyle.newValue || {}) };
@@ -172,6 +172,12 @@
   // Overlay title (v1.0.35): reflects the mode the user chose —
   // plain live translation, or transcript + LLM idiom pass. Never a
   // hardcoded language (the target is user-chosen) and no browser name.
+  function llmTitleOn(s) {
+    if (!s) return false;
+    if (s.llmEnabled === true) return true;
+    const t = String(s.llmTargetLang || 'English').trim().toLowerCase();
+    return s.task === 'translate' && t !== '' && t !== 'en' && t !== 'english';
+  }
   function updateOverlayTitle(llmOn) {
     const el = document.getElementById(OVERLAY_ID);
     const t = el && el.querySelector('.tw-title');
@@ -222,7 +228,7 @@
     // Overlay title (v1.0.35): set from the setting in
     // effect — plain live translation, or transcript + LLM.
     chrome.storage.local.get('settings', (stored) => {
-      updateOverlayTitle(!!(stored.settings && stored.settings.llmEnabled === true));
+      updateOverlayTitle(llmTitleOn(stored.settings));
     });
     // Restore a saved snap (v1.0.28) — a manual drag clears it, so a
     // hand-moved overlay is never yanked back.

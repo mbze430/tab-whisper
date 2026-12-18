@@ -7,7 +7,8 @@ const DEFAULT_SETTINGS = {
   whisperUrl: 'http://localhost:8080/v1/audio/transcriptions',
   apiKey: '',
   model: 'whisper-1',
-  language: 'ru',
+  language: '', // SOURCE language: ''/auto = auto-detect per chunk; a code FORCES that source
+  languageSemantics: 2,
   task: 'translate',
   chunkSeconds: 10,
   overlayEnabled: true,
@@ -28,12 +29,20 @@ const DEFAULT_SETTINGS = {
 
 const $ = (id) => document.getElementById(id);
 
+const SOURCE_ALIASES = { russian: 'ru', english: 'en', chinese: 'zh', mandarin: 'zh', cantonese: 'yue', german: 'de', romanian: 'ro', spanish: 'es', french: 'fr', ukrainian: 'uk', polish: 'pl' };
+function normalizeSource(v) {
+  const t = String(v || '').trim().toLowerCase();
+  if (!t || t === 'auto') return '';
+  return SOURCE_ALIASES[t] || t;
+}
+
 function readForm() {
   return {
     whisperUrl: $('whisperUrl').value.trim() || DEFAULT_SETTINGS.whisperUrl,
     apiKey: $('apiKey').value,
     model: $('model').value.trim() || 'whisper-1',
-    language: $('language').value.trim() || 'ru',
+    language: normalizeSource($('language').value),
+    languageSemantics: 2,
     task: $('task').value,
     chunkSeconds: Math.max(3, Math.min(60, Number($('chunkSeconds').value) || 10)),
     minDb: Math.max(-60, Math.min(-10, Number($('minDb').value) || -40)),
@@ -53,7 +62,7 @@ function fillForm(s) {
   $('whisperUrl').value = s.whisperUrl;
   $('apiKey').value = s.apiKey || '';
   $('model').value = s.model;
-  $('language').value = s.language;
+  $('language').value = s.language || '';
   $('task').value = s.task;
   $('chunkSeconds').value = s.chunkSeconds;
   $('minDb').value = (s.minDb === undefined || s.minDb === null) ? -40 : s.minDb;
@@ -81,7 +90,7 @@ async function saveSettings(silent) {
 function renderHistory(history) {
   const box = $('history');
   if (!history || !history.length) {
-    box.innerHTML = '<div class="empty">No transcript yet. Start capture on a tab with Russian speech.</div>';
+    box.innerHTML = '<div class="empty">No transcript yet. Start capture on a tab with speech.</div>';
     return;
   }
   box.innerHTML = history.slice(-100).map((l) => {
@@ -95,7 +104,11 @@ function renderHistory(history) {
 
 async function refresh() {
   const stored = await chrome.storage.local.get(['settings', 'transcript', 'state', 'saveWhisper', 'saveLlm']);
-  fillForm({ ...DEFAULT_SETTINGS, ...(stored.settings || {}) });
+  const merged = { ...DEFAULT_SETTINGS, ...(stored.settings || {}) };
+  // Pre-semantics-split stored source is polluted (old default 'ru' /
+  // target typed into it) — show auto; background migration persists it.
+  if (!stored.settings || stored.settings.languageSemantics !== 2) merged.language = '';
+  fillForm(merged);
   renderHistory(stored.transcript || []);
   $('saveWhisper').checked = stored.saveWhisper !== false;
   $('saveLlm').checked = stored.saveLlm !== false;
@@ -110,7 +123,7 @@ async function refresh() {
     status.textContent = 'Error: ' + state.error;
   } else if (capturing) {
     status.className = 'status live';
-    status.textContent = '● Capturing tab audio — English transcript is being generated. Latency is roughly one chunk + Whisper inference time.';
+    status.textContent = '● Capturing tab audio — transcript is being generated. Latency is roughly one chunk + Whisper inference time.';
   } else {
     status.className = 'status idle';
     status.textContent = 'Idle — not capturing.';

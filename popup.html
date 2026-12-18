@@ -25,8 +25,10 @@
     </label>
     <p class="hint">OpenAI-compatible <code>/v1/audio/transcriptions</code> endpoint.
       For OpenWebUI use <code>http://localhost:8080/api/v1/audio/transcriptions</code>
-      (change host/port to match your server). The extension switches to
-      <code>/translations</code> automatically when Task is “Translate”.</p>
+      (change host/port to match your server). <code>/translations</code> is
+      used only for Translate → English with the LLM pass off — that endpoint
+      outputs English only. Non-English targets transcribe native first, then
+      the LLM translates.</p>
     <label>API key <span class="opt">(optional — blank for local, no-auth servers)</span>
       <input id="apiKey" type="password" autocomplete="off" placeholder="leave blank for local Whisper">
     </label>
@@ -36,13 +38,14 @@
     <p class="hint">Use the model name your server expects — e.g. <code>whisper-1</code> for
       OpenAI-compatible servers, or your local model name for whisper.cpp / faster-whisper.</p>
     <div class="grid">
-      <label>Language
-        <input id="language" type="text" spellcheck="false" placeholder="ru">
+      <label>Source language <span class="opt">(blank/auto = detect)</span>
+        <input id="language" type="text" spellcheck="false" placeholder="auto">
       </label>
       <label>Chunk (seconds)
         <input id="chunkSeconds" type="number" min="3" max="60" step="1" value="10">
       </label>
     </div>
+    <p class="hint"><b>Source</b> = the language being spoken. Blank/auto (recommended) detects it per chunk. A code here (<code>ru</code>) <b>forces</b> that source even when she speaks English — only set it if Whisper keeps mis-detecting a monolingual room. This is <b>not</b> the output language; that is “Translate to” below.</p>
     <div class="grid">
       <label>Ignore chunks quieter than (dB)
         <input id="minDb" type="number" min="-60" max="-10" step="1" value="-40">
@@ -54,8 +57,8 @@
     </div>
     <label>Task
       <select id="task">
-        <option value="translate">Translate → English (Russian speech → English text)</option>
-        <option value="transcribe">Transcribe (Russian speech → Russian text)</option>
+        <option value="transcribe">Transcribe native (speech → same-language text, no translation)</option>
+        <option value="translate">Translate (speech → “Translate to” language below)</option>
       </select>
     </label>
     <label class="check"><input id="overlayEnabled" type="checkbox"> Show live transcript overlay on the page</label>
@@ -65,13 +68,13 @@
   </fieldset>
 
   <fieldset>
-    <legend>LLM idiom pass — optional, off by default (v1.0.17)</legend>
+    <legend>LLM translation pass</legend>
     <label class="check"><input id="llmEnabled" type="checkbox"> Send each line to my LLM for idiomatic translation (fixes idioms/slang Whisper translates literally)</label>
-    <p class="hint">When on, Whisper switches to Transcribe (auto-detect, same language it hears) instead of Translate, and the original line is sent with the last few lines as context to the LLM below. The overlay shows the original line first, then swaps in the LLM translation ~1–2s later. If the LLM times out or fails, the original line stays — it never blocks the live feed. Lines already in the target language are never sent to the LLM.</p>
-    <label>Translate to (LLM output language)
+    <p class="hint">How the modes combine: <b>Transcribe + this off</b> = native text only. <b>Translate + target English + this off</b> = Whisper’s own English (literal). <b>This on</b> (either Task), or <b>Translate + non-English target</b> = Whisper transcribes native first, then the LLM translates to “Translate to” — Whisper cannot output non-English, so a non-English target uses the LLM even with this unchecked. Overlay shows the original line first, then swaps in the translation ~1–2s later; LLM failure leaves the original and never blocks capture. Lines already in the target language are never sent.</p>
+    <label>Translate to <span class="opt">(target / output language — code or name)</span>
       <input id="llmTargetLang" type="text" spellcheck="false" placeholder="English">
     </label>
-    <p class="hint">Any language your LLM knows — English, Russian, Spanish, Romanian, Chinese... The LLM translates into this language instead of English. Type the language name; the tag in the overlay becomes e.g. <code>[Russian (LLM)]</code>.</p>
+    <p class="hint">Code or name: <code>en</code>/English, <code>de</code>/German, <code>ru</code>/Russian, <code>zh</code>/Chinese, <code>yue</code>/Cantonese, Romanian... Used by Task = Translate and by the LLM pass. Never sent to Whisper as the source language, and ignored by Transcribe with the LLM pass off.</p>
     <label>LLM endpoint URL
       <input id="llmUrl" type="text" spellcheck="false"
         placeholder="http://localhost:8080/v1/completions">
@@ -93,7 +96,7 @@
 
   <h2>Transcript <button id="clearBtn" class="mini">Clear</button> <button id="copyBtn" class="mini">Copy all</button> <button id="saveTranscriptBtn" class="mini">Save .txt</button></h2>
   <div class="saveopts"><label><input id="saveWhisper" type="checkbox" checked> Whisper — original lines</label> <label><input id="saveLlm" type="checkbox" checked> LLM — translation lines</label></div>
-  <div id="history" class="history"><div class="empty">No transcript yet. Start capture on a tab with Russian speech.</div></div>
+  <div id="history" class="history"><div class="empty">No transcript yet. Start capture on a tab with speech.</div></div>
 
   <p class="foot">Local only: audio chunks go to the URL above, nowhere else. No account, no minute limit — the limit is your own Whisper server's speed.</p>
   <script src="popup.js"></script>

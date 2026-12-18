@@ -73,28 +73,61 @@ const LANGUAGE_NAMES = {
   cs: 'Czech', sk: 'Slovak', hu: 'Hungarian', bg: 'Bulgarian', hr: 'Croatian',
   sr: 'Serbian', el: 'Greek', tr: 'Turkish', ar: 'Arabic', he: 'Hebrew',
   fa: 'Persian', hi: 'Hindi', ja: 'Japanese', ko: 'Korean', zh: 'Chinese',
-  th: 'Thai', vi: 'Vietnamese', id: 'Indonesian', ms: 'Malay'
+  th: 'Thai', vi: 'Vietnamese', id: 'Indonesian', ms: 'Malay',
+  mk: 'Macedonian', yue: 'Cantonese'
 };
 function languageName(code) {
   if (!code) return '';
   return LANGUAGE_NAMES[code.toLowerCase()] || code.toUpperCase();
 }
 
-// LLM target language (v1.0.25): the user types any language name in the
-// popup ("Russian", "Spanish", "Romanian"...), default English. The name
-// goes into the prompt as-is; the code is resolved by reverse lookup so
-// the skip gate can compare codes. Unknown name -> '' -> nothing is
-// skipped (every line is sent; the LLM just translates into the name).
-function llmTargetName() {
-  const name = (settings.llmTargetLang || 'English').trim();
-  return name || 'English';
+// Target language ("Translate to"): code OR name — en/English, de/German,
+// ru/Russian, zh/Chinese, yue/Cantonese. This is the OUTPUT language only;
+// it is never sent to Whisper as the source `language` parameter (that leak
+// was the Dec 17 bug: target zh forced Chinese transcription). Unknown name
+// -> code '' -> nothing is skipped (every line goes to the LLM, which
+// translates into the name as typed).
+const TARGET_ALIASES = { cn: 'zh', mandarin: 'zh', 'simplified chinese': 'zh', 'traditional chinese': 'zh' };
+function llmTargetRaw() {
+  return ((settings && settings.llmTargetLang) || 'English').trim() || 'English';
 }
 function llmTargetCode() {
-  const name = llmTargetName().toLowerCase();
+  const raw = llmTargetRaw().toLowerCase();
+  if (LANGUAGE_NAMES[raw]) return raw;
+  if (TARGET_ALIASES[raw]) return TARGET_ALIASES[raw];
   for (const code in LANGUAGE_NAMES) {
-    if (LANGUAGE_NAMES[code].toLowerCase() === name) return code;
+    if (LANGUAGE_NAMES[code].toLowerCase() === raw) return code;
   }
   return '';
+}
+function llmTargetName() {
+  const raw = llmTargetRaw();
+  // Code typed (zh) -> canonical name (Chinese) for prompt + overlay tag.
+  // Name typed -> as typed, so "Traditional Chinese" stays distinct.
+  const lower = raw.toLowerCase();
+  if (LANGUAGE_NAMES[lower]) return LANGUAGE_NAMES[lower];
+  if (TARGET_ALIASES[lower] && lower.length <= 3) return LANGUAGE_NAMES[TARGET_ALIASES[lower]];
+  return raw;
+}
+// Language semantics (Dec 17, 2026):
+// - Transcribe + LLM off: native speech -> same-language text, source
+//   auto-detected per chunk unless Source language forces a code.
+// - Translate + target English + LLM off: Whisper /translations
+//   (auto-detect source, English out — the only output that endpoint has).
+// - LLM checkbox on (either Task), OR Translate with a non-English
+//   target: native transcribe first, then LLM -> target. Whisper cannot
+//   output non-English, so a non-English target forces the LLM pass
+//   even with the checkbox unchecked — no silent English.
+function llmPassOn() {
+  if (!settings) return false;
+  if (settings.llmEnabled === true) return true;
+  return settings.task === 'translate' && llmTargetCode() !== 'en';
+}
+function modeSummary() {
+  const src = settings.language ? 'source forced to ' + settings.language : 'source auto-detect';
+  if (llmPassOn()) return 'transcribe native (' + src + ') -> LLM ' + llmTargetName();
+  if (settings.task === 'translate') return 'translate to English via Whisper (' + src + ' ignored by /translations)';
+  return 'transcribe native, no translation (' + src + ')';
 }
 
 // Hallucination blocklist (Firefox parity, Nov 25; expanded Dec 2): phrases
@@ -265,7 +298,7 @@ async function resolveLlmModel() {
 // Translate one original-language line to the user's target language
 // (default idiomatic English).
 // v1.0.22: plain /v1/completions, NOT /v1/chat/completions. The chat
-// endpoint wraps the prompt in the model's think template, and the model
+// endpoint wraps the prompt in the model's think template, and reasoning models
 // reasons for the whole 15s timeout on every call — enable_thinking:
 // false (top-level AND chat_template_kwargs) are both ignored, proven
 // Dec 1, 2026 (reasoning_content "Г" in the second chunk either way).
@@ -380,7 +413,7 @@ async function postChunk(blob, index) {
   // LLM pass (v1.0.17): when on, Whisper is forced to transcribe
   // (auto-detect, same language it hears) — translate mode would give
   // us literal English with no Russian source left for the LLM to fix.
-  const llmOn = !!(settings && settings.llmEnabled === true);
+  const llmOn = llmPassOn();
   const effectiveTask = llmOn ? 'transcribe' : settings.task;
   const url = endpointFor(effectiveTask, settings.whisperUrl);
   const form = new FormData();
@@ -389,16 +422,19 @@ async function postChunk(blob, index) {
   form.append('model', settings.model || 'whisper-1');
   // verbose_json (v1.0.12): 'json' returns text only — verbose_json also
   // returns the auto-detected source language, duration, and segments.
-  // Most Whisper servers support it; it's standard OpenAI.
+  // faster-whisper-server supports it; it's standard OpenAI.
   form.append('response_format', 'verbose_json');
-  // No language param when the LLM pass is on: auto-detect is the point.
-  if (effectiveTask === 'transcribe' && settings.language && !llmOn) {
+  // Source language only: blank/auto = no param = Whisper auto-detects
+  // per chunk. A code here FORCES that source (deliberate override for a
+  // monolingual room Whisper keeps mis-detecting). The Translate-to
+  // target must never land in this parameter.
+  if (effectiveTask === 'transcribe' && settings.language) {
     form.append('language', settings.language);
   }
   // temperature left at server default; low temp = less hallucination on short chunks.
   form.append('temperature', '0');
   // VAD REMOVED (v1.0.9): vad_filter=true killed all real translation
-  // in a live Russian room — the speaker's Russian over background music was
+  // in a live room — Russian speech over background music was
   // classified as non-speech and dropped. Back to no VAD; hallucinated
   // music lines are the lesser evil vs. losing her actual speech.
 
@@ -413,16 +449,16 @@ async function postChunk(blob, index) {
       const body = await res.text().catch(() => '');
       const msg = 'Whisper HTTP ' + res.status + ' on ' + url + (body ? ' — ' + body.slice(0, 300) : '') +
         '. Check the Whisper URL in the popup (OpenWebUI uses /api/v1/audio/transcriptions, plain whisper.cpp / faster-whisper servers use /v1/audio/transcriptions).';
-      // Some Whisper servers may not implement /v1/audio/translations:
+      // faster-whisper-server may not implement /v1/audio/translations:
       // fall back to /v1/audio/transcriptions once and keep capturing.
       // 500 too (Firefox parity): the server crashes on a silent/music
       // chunk — usually language detection, or the model OOMing against
-      // the LLM on GPU 0. Transcriptions usually succeeds where
+      // the LLM on the same GPU. Transcriptions usually succeeds where
       // translations 500s; you get Russian text instead of nothing.
       if ((res.status === 404 || res.status === 405 || res.status === 500) && settings.task === 'translate' && !llmOn && !translateFallbackTried) {
         translateFallbackTried = true;
         settings.task = 'transcribe';
-        status('Translations endpoint ' + res.status + ' on this server — falling back to transcriptions (Russian text), keep capturing. Check your Whisper server logs for the 500 cause.');
+        status('Translations endpoint ' + res.status + ' on this server — falling back to native transcription (no translation), keep capturing. Check the Whisper server logs for the ' + res.status + ' cause.');
         return;
       }
       if (res.status === 401 || res.status === 403) {
@@ -474,7 +510,7 @@ async function postChunk(blob, index) {
       // show first (translate mode would give literal English but no
       // Russian source for the LLM). The LLM translation swaps in, in
       // place, when it returns. A second Whisper call just for literal
-      // English would double GPU load on your server — not done.
+      // English would double GPU load — not done.
       chrome.runtime.sendMessage({ type: 'offscreen-transcript', line }).catch(() => {});
       if (llmOn && lineLang && lineLang !== llmTargetCode()) {
         // Rolling context: last N original lines, including this one.
@@ -676,9 +712,9 @@ async function start(tabId, newSettings, streamId) {
   audioState = 'ready';
   lastPushedState = '';
   pushCaptureState();
-  // LLM pass (v1.0.17): show the endpoint actually used — transcribe,
-  // not translate, when the LLM toggle is on.
-  status('Capturing tab audio, ' + (chunkMs / 1000) + 's chunks -> ' + endpointFor(settings.llmEnabled === true ? 'transcribe' : settings.task, settings.whisperUrl) + (settings.llmEnabled === true ? ' + LLM ' + llmUrlFor(settings.llmUrl) : ''));
+  // Show the endpoint + mode actually in effect, so source vs target
+  // is verifiable from the first status line.
+  status('Capturing tab audio, ' + (chunkMs / 1000) + 's chunks -> ' + endpointFor(llmPassOn() ? 'transcribe' : settings.task, settings.whisperUrl) + (llmPassOn() ? ' + LLM ' + llmUrlFor(settings.llmUrl) : '') + ' | mode: ' + modeSummary());
   return { ok: true };
 }
 

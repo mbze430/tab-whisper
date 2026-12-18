@@ -13,17 +13,19 @@ const DEFAULT_SETTINGS = {
   whisperUrl: 'http://localhost:8080/v1/audio/transcriptions',
   apiKey: '',
   model: 'whisper-1',
-  language: 'ru',
-  task: 'translate', // 'translate' = Russian speech -> English text; 'transcribe' = Russian text
+  language: '', // SOURCE language: ''/auto = auto-detect per chunk; a code (ru) FORCES that source
+  languageSemantics: 2, // 2 = source/target split (Dec 17, 2026); see getSettings migration
+  task: 'translate', // 'translate' = speech -> Translate-to target; 'transcribe' = speech -> same-language text
   chunkSeconds: 10,
   overlayEnabled: true,
   minDb: -40,
   showSkipped: true,
   // LLM idiom pass (v1.0.17): default OFF. When on, Whisper is forced to
   // transcribe (auto-detect, same language) and each original line is
-  // sent to the user's own LLM for an idiomatic translation. llmUrl /
-  // llmModel are user-editable in the popup, exactly like the Whisper
-  // URL — defaults below are localhost placeholders. Fill in your own
+  // sent to the user's own LLM for an idiomatic translation. llmUrl / llmModel
+  // are user-editable in the popup, exactly like the Whisper URL —
+  // defaults below are localhost placeholders. Fill in your own
+  // server; the model id is auto-discovered via GET /v1/models.
   llmEnabled: false,
   llmUrl: 'http://localhost:8080/v1/completions',
   llmModel: '',
@@ -46,7 +48,19 @@ let lastStats = null;
 
 async function getSettings() {
   const stored = await chrome.storage.local.get('settings');
-  return { ...DEFAULT_SETTINGS, ...(stored.settings || {}) };
+  const saved = stored.settings || {};
+  const settings = { ...DEFAULT_SETTINGS, ...saved };
+  // Language-semantics migration (Dec 17, 2026): the old Language field
+  // defaulted to 'ru' and doubled as a forced source, so stored values
+  // are polluted (default ru, or a target like zh typed into it). Clear
+  // it once to auto-detect; a source code set after this build is
+  // deliberate and persists.
+  if (saved.languageSemantics !== 2) {
+    settings.language = '';
+    settings.languageSemantics = 2;
+    await chrome.storage.local.set({ settings });
+  }
+  return settings;
 }
 
 async function setState(patch) {
